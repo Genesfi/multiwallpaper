@@ -729,6 +729,36 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             startExoPlayerPlayback(videoUriString)
         }
 
+        private fun switchToVideoPage(targetIndex: Int) {
+            if (!isServiceEnabled) return
+            val targetPages = if (manualPageCount > 0) manualPageCount else detectedPages
+            val clampedIndex = targetIndex.coerceIn(0, (targetPages - 1).coerceAtLeast(0))
+            manualPageIndex = clampedIndex
+
+            val targetUri = pageUris[clampedIndex]
+            if (targetUri != null && targetUri.isNotEmpty() && targetUri != "Loading...") {
+                Log.i("MW_DEBUG", "[$prefsName] VIDEO SWIPE -> Switch to Page $clampedIndex: $targetUri")
+                if (currentVideoUri != targetUri) {
+                    playVideoWallpaper(targetUri)
+                }
+            } else {
+                // Queue slot belum terisi (misal launcher bertambah halamannya)
+                engineScope.launch(Dispatchers.IO) {
+                    val candidates = getNextWallpaperUriBatch(1)
+                    val newUri = candidates.firstOrNull()
+                    if (newUri != null) {
+                        withContext(Dispatchers.Main) {
+                            pageUris[clampedIndex] = newUri
+                            if (manualPageIndex == clampedIndex) {
+                                Log.i("MW_DEBUG", "[$prefsName] VIDEO SWIPE -> Page $clampedIndex populated with: $newUri")
+                                playVideoWallpaper(newUri)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         private fun releaseSurfaceFromHwui(surface: Surface?) {
             if (surface == null || !surface.isValid) return
             try {
@@ -1404,14 +1434,14 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         // SWIPE HANDLING (VIDEO vs IMAGE)
                         if (shouldRotate && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
                             val isPrev = deltaX > 0
-                            manualPageIndex = if (isPrev) {
+                            val targetIdx = if (isPrev) {
                                 (manualPageIndex - 1 + detectedPages) % detectedPages
                             } else {
                                 (manualPageIndex + 1) % detectedPages
                             }
-                            Log.i("MW_DEBUG", "[$prefsName] VIDEO SWIPE -> Page $manualPageIndex (isPrev=$isPrev). Changing video.")
+                            Log.i("MW_DEBUG", "[$prefsName] VIDEO SWIPE GESTURE -> Page $targetIdx (isPrev=$isPrev)")
                             swipeOffset = 0f
-                            rotateWallpapers()
+                            switchToVideoPage(targetIdx)
                         } else if (isStaticLauncher && shouldRotate && detectedPages > 1) {
                             val isPrev = deltaX > 0
                             if (isPrev) {
@@ -1645,11 +1675,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         val targetIndex = (validXOffset / effectiveStep).roundToInt()
                         val clampedIndex = targetIndex.coerceIn(0, detectedPages - 1)
                         if (manualPageIndex != clampedIndex) {
-                            manualPageIndex = clampedIndex
                             if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
-                                Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE VIDEO (Static) -> Page $clampedIndex. Changing video.")
-                                rotateWallpapers()
+                                Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE VIDEO (Static) -> Page $clampedIndex.")
+                                switchToVideoPage(clampedIndex)
                             } else {
+                                manualPageIndex = clampedIndex
                                 val currentUri = pageUris[manualPageIndex] ?: "Empty"
                                 val currentScroll = pageScrollOffsets[manualPageIndex]
                                 val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
@@ -1697,11 +1727,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     val targetIndex = (validXOffset / effectiveStep).roundToInt()
                     val clampedIndex = targetIndex.coerceIn(0, detectedPages - 1)
                     if (manualPageIndex != clampedIndex) {
-                        manualPageIndex = clampedIndex
                         if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
-                            Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE VIDEO (Auto) -> Page $clampedIndex. Changing video.")
-                            rotateWallpapers()
+                            Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE VIDEO (Auto) -> Page $clampedIndex.")
+                            switchToVideoPage(clampedIndex)
                         } else {
+                            manualPageIndex = clampedIndex
                             val currentUri = pageUris[manualPageIndex] ?: "Empty"
                             val currentScroll = pageScrollOffsets[manualPageIndex]
                             val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
@@ -1980,6 +2010,16 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 
                 needsNodeUpdate = true
 
+                val currentMediaMode = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString("media_mode", "PHOTO_ONLY") ?: "PHOTO_ONLY"
+                if (isPlayingVideo || currentMediaMode == "VIDEO_ONLY") {
+                    preloadedUri = null
+                    preloadedBitmap?.recycle()
+                    preloadedBitmap = null
+                    isTransitioning = false
+                    startRotationTransition()
+                    return
+                }
+
                 // PRIORITAS: Selalu ganti halaman aktif (manualPageIndex) terlebih dahulu!
                 if (preloadedUri != null && isVideo(preloadedUri)) {
                     val vUri = preloadedUri!!
@@ -1989,13 +2029,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     playVideoWallpaper(vUri)
                     scheduleRotation()
                     preloadNextWallpaper()
-                    return
-                }
-
-                val currentMediaMode = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString("media_mode", "PHOTO_ONLY") ?: "PHOTO_ONLY"
-                if (isPlayingVideo || currentMediaMode == "VIDEO_ONLY") {
-                    isTransitioning = false
-                    startRotationTransition()
                     return
                 }
 
@@ -2348,7 +2381,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private fun startRotationTransition() {
             rotationJob?.cancel()
             rotationJob = engineScope.launch(Dispatchers.IO) {
-                val candidates = getNextWallpaperUriBatch(5).toMutableList()
+                val targetPages = if (manualPageCount > 0) manualPageCount else detectedPages
+                val batchCount = (targetPages * 2).coerceAtLeast(5)
+                val candidates = getNextWallpaperUriBatch(batchCount).toMutableList()
                 if (candidates.isEmpty()) return@launch
                 
                 var currentUri = candidates.removeAt(0)
@@ -2356,9 +2391,22 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     extractVideoDimensionsFast(currentUri)
                     withContext(Dispatchers.Main) {
                         if (!isActive) return@withContext
+                        pageUris[manualPageIndex] = currentUri
+                        val historyBatch = mutableListOf<String>()
+                        historyBatch.add(currentUri)
+                        for (p in 0 until targetPages) {
+                            if (p == manualPageIndex) continue
+                            val nextCand = if (candidates.isNotEmpty()) candidates.removeAt(0) else currentUri
+                            pageUris[p] = nextCand
+                            historyBatch.add(nextCand)
+                        }
+                        Log.i("MW_DEBUG", "[$prefsName] VIDEO QUEUE RESET (Rotation triggered). Active page: $manualPageIndex -> $currentUri")
                         playVideoWallpaper(currentUri)
                         scheduleRotation()
                         preloadNextWallpaper()
+                        engineScope.launch(Dispatchers.IO) {
+                            historyBatch.forEach { addToHistory(it) }
+                        }
                     }
                     return@launch
                 }
@@ -2645,10 +2693,23 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         extractVideoDimensionsFast(visibleUri)
                         withContext(Dispatchers.Main) {
                             if (!isActive) return@withContext
+                            val targetPages = if (manualPageCount > 0) manualPageCount else detectedPages
                             pageUris[manualPageIndex] = visibleUri
+                            val historyBatch = mutableListOf<String>()
+                            historyBatch.add(visibleUri)
+                            for (p in 0 until targetPages) {
+                                if (p == manualPageIndex) continue
+                                val nextCand = if (uriCandidates.isNotEmpty()) uriCandidates.removeAt(0) else visibleUri
+                                pageUris[p] = nextCand
+                                historyBatch.add(nextCand)
+                            }
+                            Log.i("MW_DEBUG", "[$prefsName] VIDEO QUEUE INITIALIZED ($targetPages pages). Active: $manualPageIndex -> $visibleUri")
                             playVideoWallpaper(visibleUri)
                             scheduleRotation()
                             preloadNextWallpaper()
+                            engineScope.launch(Dispatchers.IO) {
+                                historyBatch.forEach { addToHistory(it) }
+                            }
                         }
                         return@launch
                     }
