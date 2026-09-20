@@ -640,7 +640,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             videoParallaxRenderer?.setVideoDimensions(effectiveW, effectiveH)
         }
 
-        private fun initVideoParallaxRenderer(poster: Bitmap? = null, initialWidth: Int = 0, initialHeight: Int = 0) {
+        private fun initVideoParallaxRenderer(initialWidth: Int = 0, initialHeight: Int = 0) {
             val holder = surfaceHolder ?: return
             if (!holder.surface.isValid || surfaceWidth <= 0 || surfaceHeight <= 0) return
 
@@ -653,26 +653,23 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     }
                 }
             }.apply {
-                start(holder, surfaceWidth, surfaceHeight, poster, initialWidth, initialHeight)
+                setParallaxEnabled(parallaxEnabled)
+                start(holder, surfaceWidth, surfaceHeight, null, initialWidth, initialHeight)
                 updateOffsets(currentRoll, currentPitch, parallaxStrength)
             }
         }
 
         private fun attachSurfaceToPlayer() {
             val player = exoPlayer ?: return
-            if (parallaxEnabled && videoParallaxRenderer != null) {
-                val s = videoOutputSurface
-                if (s != null && s.isValid) {
-                    try { player.clearVideoSurfaceHolder(surfaceHolder) } catch (_: Exception) {}
-                    player.setVideoSurface(s)
-                    isSurfaceAttachedToPlayer = true
-                }
-            } else {
-                if (surfaceHolder.surface?.isValid == true) {
-                    try { player.clearVideoSurface() } catch (_: Exception) {}
-                    player.setVideoSurfaceHolder(surfaceHolder)
-                    isSurfaceAttachedToPlayer = true
-                }
+            val s = videoOutputSurface
+            if (s != null && s.isValid) {
+                try { player.clearVideoSurfaceHolder(surfaceHolder) } catch (_: Exception) {}
+                player.setVideoSurface(s)
+                isSurfaceAttachedToPlayer = true
+            } else if (surfaceHolder.surface?.isValid == true) {
+                try { player.clearVideoSurface() } catch (_: Exception) {}
+                player.setVideoSurfaceHolder(surfaceHolder)
+                isSurfaceAttachedToPlayer = true
             }
         }
 
@@ -694,32 +691,15 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 updateWallpaperDimensions(surfaceWidth, surfaceHeight)
             }
 
-            // Retrieve dimensions from memory cache or query fast asynchronously
-            val cachedDims = videoDimensionCache[videoUriString]
-            if (cachedDims == null) {
-                engineScope.launch(Dispatchers.IO) {
-                    val dims = extractVideoDimensionsFast(videoUriString)
-                    if (dims != null && isActive) {
-                        withContext(Dispatchers.Main) {
-                            if (currentVideoUri == videoUriString) {
-                                videoParallaxRenderer?.setVideoDimensions(dims.first, dims.second)
-                            }
-                        }
-                    }
-                }
-            }
+            // Retrieve dimensions from memory cache or query fast header (<1ms)
+            val cachedDims = videoDimensionCache[videoUriString] ?: extractVideoDimensionsFast(videoUriString)
 
-            val poster = synchronized(bitmapLock) { pageThumbnails[manualPageIndex] }
-
-            // Recycle canvas bitmaps to save memory while keeping cached poster
+            // Recycle canvas bitmaps to save memory
             synchronized(bitmapLock) {
                 pageBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
                 pageBitmaps.clear()
-                pageThumbnails.values.forEach { if (it != poster && !it.isRecycled) it.recycle() }
+                pageThumbnails.values.forEach { if (!it.isRecycled) it.recycle() }
                 pageThumbnails.clear()
-                if (poster != null) {
-                    pageThumbnails[manualPageIndex] = poster
-                }
                 pageFocalPoints.clear()
                 pageScrollOffsets.clear()
                 nextBitmap?.recycle()
@@ -738,16 +718,12 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 releaseSurfaceFromHwui(surfaceHolder?.surface)
             }
 
-            if (parallaxEnabled) {
-                if (videoParallaxRenderer == null) {
-                    initVideoParallaxRenderer(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
-                } else {
-                    videoParallaxRenderer?.resetForNewVideo(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
-                }
+            // ALWAYS use VideoParallaxRenderer for video rendering to guarantee Center-Crop & correct aspect ratio
+            if (videoParallaxRenderer == null) {
+                initVideoParallaxRenderer(cachedDims?.first ?: 0, cachedDims?.second ?: 0)
             } else {
-                videoParallaxRenderer?.release()
-                videoParallaxRenderer = null
-                videoOutputSurface = null
+                videoParallaxRenderer?.setParallaxEnabled(parallaxEnabled)
+                videoParallaxRenderer?.resetForNewVideo(null, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
             }
 
             startExoPlayerPlayback(videoUriString)
@@ -797,7 +773,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
                             exoPlayer?.let { p ->
                                 val vs = p.videoSize
-                                applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
+                                if (vs.width > 0 && vs.height > 0) {
+                                    val rot = if (vs.unappliedRotationDegrees != 0) vs.unappliedRotationDegrees else (p.videoFormat?.rotationDegrees ?: 0)
+                                    applyVideoSize(vs.width, vs.height, rot)
+                                }
                             }
                         }
                         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -805,19 +784,28 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
                                 exoPlayer?.let { p ->
                                     val vs = p.videoSize
-                                    applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
+                                    if (vs.width > 0 && vs.height > 0) {
+                                        val rot = if (vs.unappliedRotationDegrees != 0) vs.unappliedRotationDegrees else (p.videoFormat?.rotationDegrees ?: 0)
+                                        applyVideoSize(vs.width, vs.height, rot)
+                                    }
                                 }
                             }
                         }
                         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                             exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-                            applyVideoSize(videoSize.width, videoSize.height, videoSize.unappliedRotationDegrees)
+                            if (videoSize.width > 0 && videoSize.height > 0) {
+                                val rot = if (videoSize.unappliedRotationDegrees != 0) videoSize.unappliedRotationDegrees else (exoPlayer?.videoFormat?.rotationDegrees ?: 0)
+                                applyVideoSize(videoSize.width, videoSize.height, rot)
+                            }
                         }
                         override fun onRenderedFirstFrame() {
                             exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
                             exoPlayer?.let { p ->
                                 val vs = p.videoSize
-                                applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
+                                if (vs.width > 0 && vs.height > 0) {
+                                    val rot = if (vs.unappliedRotationDegrees != 0) vs.unappliedRotationDegrees else (p.videoFormat?.rotationDegrees ?: 0)
+                                    applyVideoSize(vs.width, vs.height, rot)
+                                }
                             }
                             videoConflictRetryCount = 0
                         }
@@ -850,10 +838,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     player.prepare()
                 } else {
                     player.seekTo(0)
-                }
-                val vs = player.videoSize
-                if (vs.width > 0 && vs.height > 0) {
-                    applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
                 }
                 player.playWhenReady = (visible || isPreview)
                 if (visible || isPreview) {
@@ -1095,19 +1079,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             parallaxStrength = newStrength
 
             if (isPlayingVideo) {
-                if (oldParallaxEnabled != parallaxEnabled) {
-                    if (parallaxEnabled) {
-                        val cachedDims = currentVideoUri?.let { videoDimensionCache[it] }
-                        val poster = pageThumbnails[manualPageIndex]
-                        initVideoParallaxRenderer(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
-                    } else {
-                        videoParallaxRenderer?.release()
-                        videoParallaxRenderer = null
-                        videoOutputSurface = null
-                        isSurfaceAttachedToPlayer = false
-                        attachSurfaceToPlayer()
-                    }
-                } else if (strengthChanged) {
+                videoParallaxRenderer?.setParallaxEnabled(parallaxEnabled)
+                if (oldParallaxEnabled != parallaxEnabled || strengthChanged) {
                     videoParallaxRenderer?.updateOffsets(currentRoll, currentPitch, parallaxStrength)
                 }
             }
@@ -1757,16 +1730,12 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     isWaitingForCleanSurface = false
                     videoRetryJob?.cancel()
                     startExoPlayerPlayback(currentVideoUri!!)
-                } else if (parallaxEnabled) {
-                    if (holder != null && holder.surface?.isValid == true) {
-                        if (videoParallaxRenderer == null) {
-                            initVideoParallaxRenderer()
-                        } else {
-                            videoParallaxRenderer?.updateSurface(holder, width, height)
-                        }
+                } else if (holder != null && holder.surface?.isValid == true) {
+                    if (videoParallaxRenderer == null) {
+                        initVideoParallaxRenderer()
+                    } else {
+                        videoParallaxRenderer?.updateSurface(holder, width, height)
                     }
-                } else if (exoPlayer != null && holder?.surface?.isValid == true && !isSurfaceAttachedToPlayer) {
-                    attachSurfaceToPlayer()
                 }
             }
 
@@ -1790,10 +1759,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     isWaitingForCleanSurface = false
                     videoRetryJob?.cancel()
                     startExoPlayerPlayback(currentVideoUri!!)
-                } else if (parallaxEnabled) {
-                    val cachedDims = currentVideoUri?.let { videoDimensionCache[it] }
-                    val poster = pageThumbnails[manualPageIndex]
-                    initVideoParallaxRenderer(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
+                } else {
+                    val cachedDims = currentVideoUri?.let { videoDimensionCache[it] ?: extractVideoDimensionsFast(it) }
+                    initVideoParallaxRenderer(cachedDims?.first ?: 0, cachedDims?.second ?: 0)
                     if (exoPlayer == null) {
                         startExoPlayerPlayback(currentVideoUri!!)
                     } else {
@@ -1802,13 +1770,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             exoPlayer?.play()
                         }
                     }
-                } else if (exoPlayer != null) {
-                    attachSurfaceToPlayer()
-                    if (visible || isPreview) {
-                        exoPlayer?.play()
-                    }
-                } else {
-                    startExoPlayerPlayback(currentVideoUri!!)
                 }
             }
         }
@@ -2325,6 +2286,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 
                 var currentUri = candidates.removeAt(0)
                 if (isVideo(currentUri)) {
+                    extractVideoDimensionsFast(currentUri)
                     withContext(Dispatchers.Main) {
                         if (!isActive) return@withContext
                         preloadedBitmap?.recycle()
@@ -2341,6 +2303,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 if (rawBmp == null && candidates.isNotEmpty()) {
                     currentUri = candidates.removeAt(0)
                     if (isVideo(currentUri)) {
+                        extractVideoDimensionsFast(currentUri)
                         withContext(Dispatchers.Main) {
                             if (!isActive) return@withContext
                             preloadedBitmap?.recycle()
@@ -2390,6 +2353,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 
                 var currentUri = candidates.removeAt(0)
                 if (isVideo(currentUri)) {
+                    extractVideoDimensionsFast(currentUri)
                     withContext(Dispatchers.Main) {
                         if (!isActive) return@withContext
                         playVideoWallpaper(currentUri)
@@ -2409,6 +2373,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 if (rawBmp == null && candidates.isNotEmpty()) {
                     currentUri = candidates.removeAt(0)
                     if (isVideo(currentUri)) {
+                        extractVideoDimensionsFast(currentUri)
                         withContext(Dispatchers.Main) {
                             if (!isActive) return@withContext
                             playVideoWallpaper(currentUri)
@@ -2677,6 +2642,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     Log.d("MW_DEBUG", "[$prefsName] Forced Reload Triggered. Priority Index: $manualPageIndex (BootPhase: $isBootPhase)")
                     val visibleUri = uriCandidates.removeAt(0)
                     if (isVideo(visibleUri)) {
+                        extractVideoDimensionsFast(visibleUri)
                         withContext(Dispatchers.Main) {
                             if (!isActive) return@withContext
                             pageUris[manualPageIndex] = visibleUri

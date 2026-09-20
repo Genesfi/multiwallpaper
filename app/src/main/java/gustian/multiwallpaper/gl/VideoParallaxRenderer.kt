@@ -76,6 +76,12 @@ class VideoParallaxRenderer(
     @Volatile private var currentRoll = 0f
     @Volatile private var currentPitch = 0f
     @Volatile private var parallaxStrength = 0.5f
+    @Volatile private var parallaxEnabled = false
+
+    // Pending video dimensions (to eliminate 1-frame aspect ratio distortion on swipe)
+    @Volatile private var pendingVideoWidth = 0
+    @Volatile private var pendingVideoHeight = 0
+    @Volatile private var isWaitingForFirstFrameOfNewVideo = false
 
     // Frame state
     @Volatile private var hasReceivedVideoFrame = false
@@ -195,9 +201,11 @@ class VideoParallaxRenderer(
         this.surfaceHolder = holder
         this.surfaceWidth = width
         this.surfaceHeight = height
-        this.pendingPosterBitmap = poster
         this.videoWidth = initialVideoWidth
         this.videoHeight = initialVideoHeight
+        this.pendingVideoWidth = 0
+        this.pendingVideoHeight = 0
+        this.isWaitingForFirstFrameOfNewVideo = false
         this.hasReceivedVideoFrame = false
         this.isNewFrameAvailable = false
 
@@ -231,30 +239,30 @@ class VideoParallaxRenderer(
     }
 
     /**
-     * Prepare renderer for a new video without destroying the OpenGL context or Surface.
-     * If a poster is provided, it is shown immediately until the first video frame arrives.
-     * If no poster is provided, the current video frame remains visible until the new video starts.
+     * Prepare renderer for a new video without destroying OpenGL context or surface.
+     * Keeps the previous video frame at its OWN aspect ratio until the new video's
+     * first frame arrives, completely eliminating both stretching and 1-frame glitches!
      */
     fun resetForNewVideo(poster: Bitmap? = null, initialWidth: Int = 0, initialHeight: Int = 0) {
         if (initialWidth > 0 && initialHeight > 0) {
-            this.videoWidth = initialWidth
-            this.videoHeight = initialHeight
+            this.pendingVideoWidth = initialWidth
+            this.pendingVideoHeight = initialHeight
         }
-        if (poster != null && !poster.isRecycled) {
-            this.pendingPosterBitmap = poster
-            this.hasReceivedVideoFrame = false
+        this.isWaitingForFirstFrameOfNewVideo = true
+        this.isNewFrameAvailable = false
+    }
+
+    fun setParallaxEnabled(enabled: Boolean) {
+        if (this.parallaxEnabled != enabled) {
+            this.parallaxEnabled = enabled
             renderHandler?.post {
-                uploadPosterBitmap(poster)
                 drawFrame()
             }
         }
     }
 
-    /**
-     * Set a poster bitmap for instant display before first video frame decodes.
-     */
     fun setPosterBitmap(bitmap: Bitmap?) {
-        resetForNewVideo(bitmap, 0, 0)
+        // No-op to avoid distorted bitmap posters
     }
 
     /**
@@ -262,6 +270,11 @@ class VideoParallaxRenderer(
      */
     fun setVideoDimensions(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
+        if (isWaitingForFirstFrameOfNewVideo) {
+            this.pendingVideoWidth = width
+            this.pendingVideoHeight = height
+            return
+        }
         if (this.videoWidth == width && this.videoHeight == height) return
         this.videoWidth = width
         this.videoHeight = height
@@ -418,15 +431,13 @@ class VideoParallaxRenderer(
         val st = SurfaceTexture(videoTextureId)
         st.setOnFrameAvailableListener({
             renderHandler?.post {
-                val sTex = surfaceTexture ?: return@post
-                hasReceivedVideoFrame = true
                 if (!isPaused) {
                     isNewFrameAvailable = true
                     drawFrame()
                 } else {
                     try {
-                        sTex.updateTexImage()
-                        sTex.getTransformMatrix(stMatrix)
+                        surfaceTexture?.updateTexImage()
+                        surfaceTexture?.getTransformMatrix(stMatrix)
                         isNewFrameAvailable = false
                     } catch (_: Exception) {}
                 }
@@ -436,12 +447,6 @@ class VideoParallaxRenderer(
 
         val surface = Surface(st)
         outputSurface = surface
-
-        // 8. Upload initial poster bitmap if available
-        uploadPosterBitmap(pendingPosterBitmap)
-        if (posterTextureId != 0) {
-            drawFrame()
-        }
 
         // Notify caller that surface is ready for ExoPlayer
         onSurfaceReadyListener(surface)
@@ -486,7 +491,7 @@ class VideoParallaxRenderer(
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
 
-            if (videoWidth <= 0 || videoHeight <= 0) {
+            if (videoWidth <= 0 || videoHeight <= 0 || pendingPosterBitmap == bitmap) {
                 videoWidth = bitmap.width
                 videoHeight = bitmap.height
             }
@@ -507,38 +512,44 @@ class VideoParallaxRenderer(
         var scaleX = 1.0f
         var scaleY = 1.0f
 
-        // Center crop scaling
+        // Center crop scaling (100% distortion-free aspect ratio preservation)
         if (videoAspect > screenAspect) {
             scaleX = videoAspect / screenAspect
         } else {
             scaleY = screenAspect / videoAspect
         }
 
-        // Parallax zoom slack: 6% to 20% extra scale (+20% more range)
-        // ensures no black borders when shifting
-        val strength = parallaxStrength.coerceIn(0f, 1f)
-        val zoomSlack = 1.06f + (strength * 0.15f)
-        scaleX *= zoomSlack
-        scaleY *= zoomSlack
+        if (parallaxEnabled) {
+            // Parallax zoom slack: 6% to 20% extra scale (+20% more range)
+            // ensures no black borders when shifting
+            val strength = parallaxStrength.coerceIn(0f, 1f)
+            val zoomSlack = 1.06f + (strength * 0.15f)
+            scaleX *= zoomSlack
+            scaleY *= zoomSlack
 
-        // Extra room available for movement (in NDC)
-        val slackX = (scaleX - 1.0f).coerceAtLeast(0.02f)
-        val slackY = (scaleY - 1.0f).coerceAtLeast(0.02f)
+            // Extra room available for movement (in NDC)
+            val slackX = (scaleX - 1.0f).coerceAtLeast(0.02f)
+            val slackY = (scaleY - 1.0f).coerceAtLeast(0.02f)
 
-        // Translation based on sensor roll & pitch (+20% boost, much more responsive at 50% slider)
-        val sensitivityBoost = 1.20f
-        val rollFactor = (currentRoll / 7.5f).coerceIn(-1.5f, 1.5f)
-        val pitchFactor = (currentPitch / 7.5f).coerceIn(-1.5f, 1.5f)
+            // Translation based on sensor roll & pitch (+20% boost, much more responsive at 50% slider)
+            val sensitivityBoost = 1.20f
+            val rollFactor = (currentRoll / 7.5f).coerceIn(-1.5f, 1.5f)
+            val pitchFactor = (currentPitch / 7.5f).coerceIn(-1.5f, 1.5f)
 
-        val rawShiftX = rollFactor * slackX * strength * sensitivityBoost
-        val rawShiftY = -pitchFactor * slackY * strength * sensitivityBoost
+            val rawShiftX = rollFactor * slackX * strength * sensitivityBoost
+            val rawShiftY = -pitchFactor * slackY * strength * sensitivityBoost
 
-        val shiftX = rawShiftX.coerceIn(-slackX, slackX)
-        val shiftY = rawShiftY.coerceIn(-slackY, slackY)
+            val shiftX = rawShiftX.coerceIn(-slackX, slackX)
+            val shiftY = rawShiftY.coerceIn(-slackY, slackY)
 
-        Matrix.setIdentityM(outMatrix, 0)
-        Matrix.translateM(outMatrix, 0, shiftX, shiftY, 0f)
-        Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
+            Matrix.setIdentityM(outMatrix, 0)
+            Matrix.translateM(outMatrix, 0, shiftX, shiftY, 0f)
+            Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
+        } else {
+            // Exact Center Crop: 0 sensor shift, 0 zoom slack, 100% correct aspect ratio
+            Matrix.setIdentityM(outMatrix, 0)
+            Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
+        }
     }
 
     private fun drawFrame() {
@@ -549,75 +560,60 @@ class VideoParallaxRenderer(
         }
 
         try {
-            if (hasReceivedVideoFrame) {
-                // Render live video texture from ExoPlayer
-                val st = surfaceTexture ?: return
-                if (isNewFrameAvailable) {
-                    isNewFrameAvailable = false
-                    try {
-                        st.updateTexImage()
-                        st.getTransformMatrix(stMatrix)
-                    } catch (e: Exception) {
-                        Log.w(tag, "st.updateTexImage exception: ${e.message}")
+            val st = surfaceTexture
+            if (st != null && isNewFrameAvailable) {
+                isNewFrameAvailable = false
+                try {
+                    st.updateTexImage()
+                    st.getTransformMatrix(stMatrix)
+                    hasReceivedVideoFrame = true
+
+                    // Synchronously commit new video dimensions at the exact atomic instant
+                    // the new texture frame is bound!
+                    if (isWaitingForFirstFrameOfNewVideo) {
+                        isWaitingForFirstFrameOfNewVideo = false
+                        if (pendingVideoWidth > 0 && pendingVideoHeight > 0) {
+                            videoWidth = pendingVideoWidth
+                            videoHeight = pendingVideoHeight
+                            pendingVideoWidth = 0
+                            pendingVideoHeight = 0
+                        }
                     }
+                } catch (e: Exception) {
+                    Log.w(tag, "st.updateTexImage exception: ${e.message}")
                 }
-
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                GLES20.glUseProgram(oesProgram)
-
-                computeMatrices(mvpMatrix)
-                GLES20.glUniformMatrix4fv(uMVPMatrixHandle, 1, false, mvpMatrix, 0)
-                GLES20.glUniformMatrix4fv(uSTMatrixHandle, 1, false, stMatrix, 0)
-
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTextureId)
-                GLES20.glUniform1i(uSamplerHandle, 0)
-
-                vertexBuffer.position(0)
-                GLES20.glEnableVertexAttribArray(aPositionHandle)
-                GLES20.glVertexAttribPointer(aPositionHandle, 2, GLES20.GL_FLOAT, false, 8, vertexBuffer)
-
-                texCoordBuffer.position(0)
-                GLES20.glEnableVertexAttribArray(aTexCoordHandle)
-                GLES20.glVertexAttribPointer(aTexCoordHandle, 2, GLES20.GL_FLOAT, false, 8, texCoordBuffer)
-
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-                GLES20.glDisableVertexAttribArray(aPositionHandle)
-                GLES20.glDisableVertexAttribArray(aTexCoordHandle)
-
-                // Once live video frames have taken over, poster texture can be cleaned up
-                if (posterTextureId != 0) {
-                    val tex = intArrayOf(posterTextureId)
-                    GLES20.glDeleteTextures(1, tex, 0)
-                    posterTextureId = 0
-                    pendingPosterBitmap = null
-                }
-            } else if (posterTextureId != 0) {
-                // Render poster placeholder while video is loading (Zero Black Screen)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                GLES20.glUseProgram(posterProgram)
-
-                computeMatrices(mvpMatrix)
-                GLES20.glUniformMatrix4fv(posterMVPMatrixHandle, 1, false, mvpMatrix, 0)
-
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, posterTextureId)
-                GLES20.glUniform1i(posterSamplerHandle, 0)
-
-                vertexBuffer.position(0)
-                GLES20.glEnableVertexAttribArray(posterPositionHandle)
-                GLES20.glVertexAttribPointer(posterPositionHandle, 2, GLES20.GL_FLOAT, false, 8, vertexBuffer)
-
-                posterTexBuffer.position(0)
-                GLES20.glEnableVertexAttribArray(posterTexCoordHandle)
-                GLES20.glVertexAttribPointer(posterTexCoordHandle, 2, GLES20.GL_FLOAT, false, 8, posterTexBuffer)
-
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-                GLES20.glDisableVertexAttribArray(posterPositionHandle)
-                GLES20.glDisableVertexAttribArray(posterTexCoordHandle)
             }
+
+            if (!hasReceivedVideoFrame) {
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                return
+            }
+
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glUseProgram(oesProgram)
+
+            computeMatrices(mvpMatrix)
+            GLES20.glUniformMatrix4fv(uMVPMatrixHandle, 1, false, mvpMatrix, 0)
+            GLES20.glUniformMatrix4fv(uSTMatrixHandle, 1, false, stMatrix, 0)
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTextureId)
+            GLES20.glUniform1i(uSamplerHandle, 0)
+
+            vertexBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(aPositionHandle)
+            GLES20.glVertexAttribPointer(aPositionHandle, 2, GLES20.GL_FLOAT, false, 8, vertexBuffer)
+
+            texCoordBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(aTexCoordHandle)
+            GLES20.glVertexAttribPointer(aTexCoordHandle, 2, GLES20.GL_FLOAT, false, 8, texCoordBuffer)
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glDisableVertexAttribArray(aPositionHandle)
+            GLES20.glDisableVertexAttribArray(aTexCoordHandle)
 
             val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
             if (!swapped) {
