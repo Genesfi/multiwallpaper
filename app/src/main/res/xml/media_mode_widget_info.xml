@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/media_mode_widget"
+    android:minWidth="110dp"
+    android:minHeight="40dp"
+    android:targetCellWidth="2"
+    android:targetCellHeight="1"
+    android:previewImage="@drawable/ic_launcher_foreground"
+    android:description="@string/media_mode_widget_label"
+    android:resizeMode="horizontal|vertical"
+    android:minResizeWidth="70dp"
+    android:minResizeHeight="36dp"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen">
+</appwidget-provider>

@@ -60,6 +60,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.pager.*
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.viewinterop.AndroidView
@@ -586,6 +592,23 @@ fun DoubleTapTargetButton(
     }
 }
 
+fun formatMediaSummary(photoCount: Int, videoCount: Int): String {
+    return when {
+        photoCount > 0 && videoCount > 0 -> {
+            val photoStr = "$photoCount " + if (photoCount == 1) "image" else "images"
+            val videoStr = "$videoCount " + if (videoCount == 1) "video" else "videos"
+            "$photoStr • $videoStr"
+        }
+        videoCount > 0 -> {
+            "$videoCount " + if (videoCount == 1) "video" else "videos"
+        }
+        photoCount > 0 -> {
+            "$photoCount " + if (photoCount == 1) "image" else "images"
+        }
+        else -> "0 images"
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FolderScreen(
@@ -685,8 +708,19 @@ fun FolderScreen(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
                     shape = RoundedCornerShape(4.dp)
                 ) {
+                    val totalPhotos = remember(scannedImages) { scannedImages.count { !it.isVideo } }
+                    val totalVideos = remember(scannedImages) { scannedImages.count { it.isVideo } }
+                    val totalSummary = remember(totalPhotos, totalVideos) {
+                        if (totalPhotos > 0 && totalVideos > 0) {
+                            "Total: $totalPhotos Images • $totalVideos Videos"
+                        } else if (totalVideos > 0) {
+                            "Total: $totalVideos Videos"
+                        } else {
+                            "Total: $totalPhotos Images"
+                        }
+                    }
                     Text(
-                        "Total: ${scannedImages.size} Images",
+                        totalSummary,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
@@ -719,13 +753,23 @@ fun FolderScreen(
                 onDismissRequest = { showSavePresetDialog = false },
                 title = { Text("Save Preset") },
                 text = {
-                    OutlinedTextField(
-                        value = presetName,
-                        onValueChange = { presetName = it },
-                        label = { Text("Preset Name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Column {
+                        OutlinedTextField(
+                            value = presetName,
+                            onValueChange = { presetName = it },
+                            label = { Text("Preset Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val savePhotos = remember(scannedImages) { scannedImages.count { !it.isVideo } }
+                        val saveVideos = remember(scannedImages) { scannedImages.count { it.isVideo } }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Includes: ${formatMediaSummary(savePhotos, saveVideos)} (${folders.size} folders)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 },
                 confirmButton = {
                     Button(onClick = {
@@ -774,6 +818,11 @@ fun FolderScreen(
                 if (isExp) {
                     items(parentFolders) { f ->
                         val sel = selectedIds.contains(f.id)
+                        val folderImgs = remember(f.uriString, scannedImages) {
+                            scannedImages.filter { it.uriString.startsWith(f.uriString) }
+                        }
+                        val folderPhotos = remember(folderImgs) { folderImgs.count { !it.isVideo } }
+                        val folderVideos = remember(folderImgs) { folderImgs.count { it.isVideo } }
                         val folderPreview = remember(f.uriString, scannedImages) {
                             // First try exact match (images directly in this folder)
                             scannedImages.firstOrNull { it.folderUriString == f.uriString }?.uriString
@@ -793,14 +842,28 @@ fun FolderScreen(
                                         } else {
                                             Icon(Icons.Default.Folder, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
+                                        if (folderVideos > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(2.dp)
+                                                    .size(14.dp)
+                                                    .background(Color.Black.copy(alpha = 0.7f), CircleShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.PlayArrow,
+                                                    contentDescription = "Video",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(9.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
                                     Text(f.displayName, style = MaterialTheme.typography.bodyMedium)
-                                    val count = remember(f.uriString, scannedImages) {
-                                        scannedImages.count { it.uriString.startsWith(f.uriString) }
-                                    }
-                                    Text("$count images", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    Text(formatMediaSummary(folderPhotos, folderVideos), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                 }
                                 if (selectedIds.isEmpty()) IconButton(onClick = { onDeleteFolder(f) }) { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
                             }
@@ -930,6 +993,19 @@ fun PresetManagerDialog(
                 LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(presets, key = { it.id ?: 0 }) { preset ->
                         val isSelected = selectedIds.contains(preset.id)
+                        val matchingImgs = remember(preset.folderUris, scannedImages) {
+                            scannedImages.filter { img -> preset.folderUris.any { fUri -> img.uriString.startsWith(fUri) } }
+                        }
+                        val presetPhotos = remember(preset, matchingImgs) {
+                            if (preset.imageCount > 0 || preset.videoCount > 0) preset.imageCount
+                            else matchingImgs.count { !it.isVideo }
+                        }
+                        val presetVideos = remember(preset, matchingImgs) {
+                            if (preset.imageCount > 0 || preset.videoCount > 0) preset.videoCount
+                            else matchingImgs.count { it.isVideo }
+                        }
+                        val hasVideo = presetVideos > 0 || isVideoUri(preset.thumbnailUri) || preset.favoriteData.contains("\"isVideo\":true") || preset.favoriteData.contains("\"isVideo\": true")
+
                         Card(
                             modifier = Modifier.fillMaxWidth().combinedClickable(
                                 onClick = {
@@ -958,6 +1034,23 @@ fun PresetManagerDialog(
                                     } else {
                                         Icon(Icons.Default.Collections, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
+                                    if (hasVideo) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(3.dp)
+                                                .size(16.dp)
+                                                .background(Color.Black.copy(alpha = 0.7f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                Icons.Default.PlayArrow,
+                                                contentDescription = "Video",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                        }
+                                    }
                                     if (isSelected) {
                                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))) {
                                             Icon(Icons.Default.Check, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.onPrimary)
@@ -965,11 +1058,47 @@ fun PresetManagerDialog(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                                    Text(preset.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
-                                    val totalImgs = remember(preset.folderUris, scannedImages) {
-                                        scannedImages.count { img -> preset.folderUris.any { fUri -> img.uriString.startsWith(fUri) } }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(preset.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
+                                        if (hasVideo) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                                shape = RoundedCornerShape(4.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.PlayArrow,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                    Spacer(Modifier.width(2.dp))
+                                                    Text(
+                                                        if (presetVideos > 0) "$presetVideos Videos" else "Video",
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
-                                    Text("${preset.folderUris.size} folders • $totalImgs images", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    val mediaSummary = if (presetPhotos > 0 || presetVideos > 0) {
+                                        formatMediaSummary(presetPhotos, presetVideos)
+                                    } else if (hasVideo) {
+                                        "Contains videos"
+                                    } else null
+
+                                    val subtitle = if (mediaSummary != null) {
+                                        "${preset.folderUris.size} folders • $mediaSummary"
+                                    } else {
+                                        "${preset.folderUris.size} folders"
+                                    }
+                                    Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 if (selectedIds.isEmpty()) {
                                     IconButton(onClick = { presetToDelete = preset }) {
@@ -1083,6 +1212,9 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                         ) {
                             Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (selectedFolderUris.isNotEmpty()) Checkbox(isSelected, { viewModel.toggleGalleryFolderSelection(uri) })
+                                val photoCount = remember(imgs) { imgs.count { !it.isVideo } }
+                                val videoCount = remember(imgs) { imgs.count { it.isVideo } }
+
                                 Box(modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
                                     val firstImg = imgs.firstOrNull()
                                     if (firstImg != null) {
@@ -1090,10 +1222,27 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                     } else {
                                         Icon(if (isExp) Icons.Default.FolderOpen else Icons.Default.Folder, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.primary)
                                     }
+                                    if (videoCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(2.dp)
+                                                .size(15.dp)
+                                                .background(Color.Black.copy(alpha = 0.7f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                Icons.Default.PlayArrow,
+                                                contentDescription = "Video",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                        }
+                                    }
                                 }
                                 Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
                                     Text(name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${imgs.size} images", style = MaterialTheme.typography.labelSmall)
+                                    Text(formatMediaSummary(photoCount, videoCount), style = MaterialTheme.typography.labelSmall)
                                 }
                                 IconButton(onClick = { viewModel.toggleFavoriteFolder(uri) }) { Icon(if (anyFav) Icons.Default.Star else Icons.Default.StarOutline, null, tint = if (anyFav) Color(0xFFEAB308) else MaterialTheme.colorScheme.onSurfaceVariant) }
                                 Icon(if (isExp) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
@@ -2624,6 +2773,7 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                         }
                         var scale by remember { mutableFloatStateOf(1f) }
                         var offset by remember { mutableStateOf(Offset.Zero) }
+                        var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
                         val animatedScale by animateFloatAsState(targetValue = scale, label = "hist_zoom_scale")
                         val animatedOffsetX by animateFloatAsState(targetValue = offset.x, label = "hist_pan_offset_x")
@@ -2631,11 +2781,26 @@ fun SettingsScreen(viewModel: HomeViewModel) {
 
                         Dialog(
                             onDismissRequest = { previewIndex = null },
-                            properties = DialogProperties(usePlatformDefaultWidth = false)
+                            properties = DialogProperties(
+                                usePlatformDefaultWidth = false,
+                                decorFitsSystemWindows = false
+                            )
                         ) {
+                            val view = LocalView.current
+                            DisposableEffect(view) {
+                                val window = (view.parent as? DialogWindowProvider)?.window
+                                if (window != null) {
+                                    WindowCompat.setDecorFitsSystemWindows(window, false)
+                                    window.statusBarColor = android.graphics.Color.TRANSPARENT
+                                    window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                                }
+                                onDispose {}
+                            }
+
                             Box(modifier = Modifier
                                 .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.9f))
+                                .onSizeChanged { containerSize = it }
+                                .background(Color.Black.copy(alpha = 0.95f))
                                 .pointerInput(Unit) {
                                     detectTapGestures(
                                         onDoubleTap = {
@@ -2644,15 +2809,23 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                                                 offset = Offset.Zero
                                             } else {
                                                 scale = 2.5f
+                                                offset = Offset.Zero
                                             }
                                         }
                                     )
                                 }
                                 .pointerInput(Unit) {
                                     detectTransformGestures { _, pan, zoom, _ ->
-                                        scale = (scale * zoom).coerceIn(1f, 5f)
-                                        if (scale > 1f) {
-                                            offset += pan
+                                        val newScale = (scale * zoom).coerceIn(1f, 5f)
+                                        scale = newScale
+                                        if (newScale > 1f && containerSize.width > 0 && containerSize.height > 0) {
+                                            val maxX = (containerSize.width / 2f) * (newScale - 1f)
+                                            val maxY = (containerSize.height / 2f) * (newScale - 1f)
+                                            val newOffset = offset + pan
+                                            offset = Offset(
+                                                x = newOffset.x.coerceIn(-maxX, maxX),
+                                                y = newOffset.y.coerceIn(-maxY, maxY)
+                                            )
                                         } else {
                                             offset = Offset.Zero
                                         }
@@ -2663,12 +2836,7 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                                     state = pagerState,
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .graphicsLayer(
-                                            scaleX = animatedScale,
-                                            scaleY = animatedScale,
-                                            translationX = animatedOffsetX,
-                                            translationY = animatedOffsetY
-                                        ),
+                                        .clipToBounds(),
                                     pageSpacing = 16.dp,
                                     userScrollEnabled = scale <= 1.05f,
                                     key = { index -> 
@@ -2681,7 +2849,13 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                                         LaunchedEffect(Unit) {
                                             viewModel.loadMoreHistory()
                                         }
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .statusBarsPadding()
+                                                .navigationBarsPadding(),
+                                            contentAlignment = Alignment.Center
+                                        ) {
                                             CircularProgressIndicator(color = Color.White)
                                         }
                                         return@HorizontalPager
@@ -2697,31 +2871,45 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                                     val currentFavorites by viewModel.favorites.collectAsState(initial = emptyList())
                                     val favorite = currentFavorites.any { it.uriString == uri }
                                     
-                                    Column(
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .padding(16.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center
+                                            .graphicsLayer {
+                                                val isCurrentPage = page == pagerState.currentPage
+                                                scaleX = if (isCurrentPage) animatedScale else 1f
+                                                scaleY = if (isCurrentPage) animatedScale else 1f
+                                                translationX = if (isCurrentPage) animatedOffsetX else 0f
+                                                translationY = if (isCurrentPage) animatedOffsetY else 0f
+                                            },
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        if (isVideoUri(uri)) {
-                                            VideoPlayerPreview(
-                                                uri = Uri.parse(uri),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(12.dp)),
-                                                isPlaying = (page == pagerState.currentPage)
-                                            )
-                                        } else {
-                                            AsyncImage(
-                                                model = Uri.parse(uri),
-                                                contentDescription = null,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(12.dp)),
-                                                contentScale = ContentScale.Fit
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .statusBarsPadding()
+                                                .navigationBarsPadding()
+                                                .padding(16.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Center
+                                        ) {
+                                            if (isVideoUri(uri)) {
+                                                VideoPlayerPreview(
+                                                    uri = Uri.parse(uri),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(12.dp)),
+                                                    isPlaying = (page == pagerState.currentPage)
+                                                )
+                                            } else {
+                                                AsyncImage(
+                                                    model = Uri.parse(uri),
+                                                    contentDescription = null,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(12.dp)),
+                                                    contentScale = ContentScale.Fit
                                             )
                                         }
                                         Spacer(Modifier.height(16.dp))
@@ -2795,14 +2983,14 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                                         }
                                     }
                                 }
+                            }
                                 
-                                // Close button on top
-                                IconButton(
-                                    onClick = { previewIndex = null },
-                                    modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
-                                ) {
-                                    Icon(Icons.Default.Close, null, tint = Color.White)
-                                }
+                            // Close button on top
+                            IconButton(
+                                onClick = { previewIndex = null },
+                                modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(16.dp)
+                            ) {
+                                Icon(Icons.Default.Close, null, tint = Color.White)
                             }
                         }
                     }
@@ -3186,6 +3374,7 @@ fun SettingsScreen(viewModel: HomeViewModel) {
         }
     }
 }
+}
 
 @Composable
 fun SettingRow(title: String, subtitle: String? = null, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
@@ -3378,6 +3567,7 @@ fun ImageDetailDialog(
     // Zoom & Pan states
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
     
     val animatedScale by animateFloatAsState(targetValue = scale, label = "zoom_scale")
     val animatedOffsetX by animateFloatAsState(targetValue = offset.x, label = "pan_offset_x")
@@ -3430,11 +3620,26 @@ fun ImageDetailDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            if (window != null) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
+                window.navigationBarColor = android.graphics.Color.TRANSPARENT
+            }
+            onDispose {}
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { containerSize = it }
                 .background(Color.Black)
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -3445,15 +3650,23 @@ fun ImageDetailDialog(
                                 offset = Offset.Zero
                             } else {
                                 scale = 2.5f
+                                offset = Offset.Zero
                             }
                         }
                     )
                 }
                 .pointerInput(Unit) {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        scale = (scale * zoom).coerceIn(1f, 5f)
-                        if (scale > 1f) {
-                            offset += pan
+                        val newScale = (scale * zoom).coerceIn(1f, 5f)
+                        scale = newScale
+                        if (newScale > 1f && containerSize.width > 0 && containerSize.height > 0) {
+                            val maxX = (containerSize.width / 2f) * (newScale - 1f)
+                            val maxY = (containerSize.height / 2f) * (newScale - 1f)
+                            val newOffset = offset + pan
+                            offset = Offset(
+                                x = newOffset.x.coerceIn(-maxX, maxX),
+                                y = newOffset.y.coerceIn(-maxY, maxY)
+                            )
                         } else {
                             offset = Offset.Zero
                         }
@@ -3462,7 +3675,9 @@ fun ImageDetailDialog(
         ) {
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds(),
                 pageSpacing = 16.dp,
                 userScrollEnabled = scale <= 1.05f,
                 beyondViewportPageCount = 1
@@ -3596,10 +3811,11 @@ fun ImageDetailDialog(
                             .fillMaxWidth()
                             .background(
                                 androidx.compose.ui.graphics.Brush.verticalGradient(
-                                    colors = listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent)
+                                    colors = listOf(Color.Black.copy(alpha = 0.85f), Color.Transparent)
                                 )
                             )
-                            .padding(top = 48.dp, bottom = 24.dp, start = 20.dp, end = 20.dp),
+                            .statusBarsPadding()
+                            .padding(top = 12.dp, bottom = 24.dp, start = 20.dp, end = 20.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -4121,8 +4337,22 @@ fun ManualFocalEditorDialog(viewModel: HomeViewModel, onDismiss: () -> Unit) {
 
     Dialog(
         onDismissRequest = { onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            if (window != null) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
+                window.navigationBarColor = android.graphics.Color.TRANSPARENT
+            }
+            onDispose {}
+        }
+
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = Color.Black
@@ -4180,7 +4410,8 @@ fun ManualFocalEditorDialog(viewModel: HomeViewModel, onDismiss: () -> Unit) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.7f), Color.Transparent)))
-                        .padding(top = 48.dp, start = 20.dp, end = 20.dp, bottom = 20.dp),
+                        .statusBarsPadding()
+                        .padding(top = 12.dp, start = 20.dp, end = 20.dp, bottom = 20.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -4198,6 +4429,7 @@ fun ManualFocalEditorDialog(viewModel: HomeViewModel, onDismiss: () -> Unit) {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(24.dp)
                         .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
                         .padding(20.dp),

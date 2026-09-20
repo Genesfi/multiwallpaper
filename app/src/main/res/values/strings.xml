@@ -3,4 +3,5 @@
     <string name="live_wallpaper_label">Multi Wallpaper (Home)</string>
     <string name="live_wallpaper_label_lock">Multi Wallpaper (Lock)</string>
     <string name="live_wallpaper_description">Menampilkan wallpaper berbeda di setiap halaman layar utama dari folder lokal pilihan Anda.</string>
+    <string name="media_mode_widget_label">Media Switcher (Photo/Video)</string>
 </resources>

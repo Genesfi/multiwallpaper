@@ -64,6 +64,8 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+data class VideoMetadata(val poster: Bitmap?, val width: Int, val height: Int)
+
 abstract class BaseMultiWallpaperService : WallpaperService() {
 
     abstract fun getPreferencesName(): String
@@ -570,6 +572,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private val failedVideoUris = mutableSetOf<String>()
         private var videoRetryJob: Job? = null
         private var isSurfaceAttachedToPlayer = false
+        private var videoParallaxRenderer: gustian.multiwallpaper.gl.VideoParallaxRenderer? = null
+        private var videoOutputSurface: Surface? = null
+        private val videoDimensionCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Int>>()
 
         private fun isVideo(uriString: String?): Boolean {
             if (uriString == null) return false
@@ -584,8 +589,95 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
         }
 
+        /**
+         * Fast header-only video dimension extraction (no frame decoding, runs in milliseconds).
+         */
+        private fun extractVideoDimensionsFast(uriString: String): Pair<Int, Int>? {
+            videoDimensionCache[uriString]?.let { return it }
+            return try {
+                val uri = Uri.parse(uriString)
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    if (uri.scheme == "file") {
+                        retriever.setDataSource(uri.path)
+                    } else {
+                        retriever.setDataSource(applicationContext, uri)
+                    }
+                    val widthStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    val heightStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    val rotationStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                    var vw = widthStr?.toIntOrNull() ?: 0
+                    var vh = heightStr?.toIntOrNull() ?: 0
+                    val rotation = rotationStr?.toIntOrNull() ?: 0
+                    if (rotation == 90 || rotation == 270) {
+                        val temp = vw
+                        vw = vh
+                        vh = temp
+                    }
+                    if (vw > 0 && vh > 0) {
+                        val pair = Pair(vw, vh)
+                        videoDimensionCache[uriString] = pair
+                        pair
+                    } else null
+                } finally {
+                    try { retriever.release() } catch (_: Exception) {}
+                }
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        private fun applyVideoSize(width: Int, height: Int, rotationDegrees: Int = 0) {
+            if (width <= 0 || height <= 0) return
+            val (effectiveW, effectiveH) = if (rotationDegrees == 90 || rotationDegrees == 270) {
+                height to width
+            } else {
+                width to height
+            }
+            currentVideoUri?.let { uri ->
+                videoDimensionCache[uri] = Pair(effectiveW, effectiveH)
+            }
+            videoParallaxRenderer?.setVideoDimensions(effectiveW, effectiveH)
+        }
+
+        private fun initVideoParallaxRenderer(poster: Bitmap? = null, initialWidth: Int = 0, initialHeight: Int = 0) {
+            val holder = surfaceHolder ?: return
+            if (!holder.surface.isValid || surfaceWidth <= 0 || surfaceHeight <= 0) return
+
+            videoParallaxRenderer?.release()
+            videoParallaxRenderer = gustian.multiwallpaper.gl.VideoParallaxRenderer { readySurface ->
+                handler.post {
+                    videoOutputSurface = readySurface
+                    if (isPlayingVideo && exoPlayer != null) {
+                        attachSurfaceToPlayer()
+                    }
+                }
+            }.apply {
+                start(holder, surfaceWidth, surfaceHeight, poster, initialWidth, initialHeight)
+                updateOffsets(currentRoll, currentPitch, parallaxStrength)
+            }
+        }
+
+        private fun attachSurfaceToPlayer() {
+            val player = exoPlayer ?: return
+            if (parallaxEnabled && videoParallaxRenderer != null) {
+                val s = videoOutputSurface
+                if (s != null && s.isValid) {
+                    try { player.clearVideoSurfaceHolder(surfaceHolder) } catch (_: Exception) {}
+                    player.setVideoSurface(s)
+                    isSurfaceAttachedToPlayer = true
+                }
+            } else {
+                if (surfaceHolder.surface?.isValid == true) {
+                    try { player.clearVideoSurface() } catch (_: Exception) {}
+                    player.setVideoSurfaceHolder(surfaceHolder)
+                    isSurfaceAttachedToPlayer = true
+                }
+            }
+        }
+
         private fun playVideoWallpaper(videoUriString: String) {
-            // Mark video as active and stop canvas immediately
+            val isFirstVideoInit = !isPlayingVideo
             isPlayingVideo = true
             isLoading = false
             handler.removeCallbacks(drawRunnable)
@@ -597,17 +689,37 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             pageUris[manualPageIndex] = videoUriString
             engineScope.launch(Dispatchers.IO) { addToHistory(videoUriString) }
 
-            // Ensure wallpaper surface dimensions are set to 1x screen width for video
-            if (surfaceWidth > 0 && surfaceHeight > 0) {
+            // Ensure wallpaper surface dimensions are set to 1x screen width for video only if changed
+            if (surfaceWidth > 0 && surfaceHeight > 0 && lastSuggestedWidth != surfaceWidth) {
                 updateWallpaperDimensions(surfaceWidth, surfaceHeight)
             }
 
-            // 1. Recycle & clear all canvas bitmaps & thumbnails to conserve RAM while video is running
+            // Retrieve dimensions from memory cache or query fast asynchronously
+            val cachedDims = videoDimensionCache[videoUriString]
+            if (cachedDims == null) {
+                engineScope.launch(Dispatchers.IO) {
+                    val dims = extractVideoDimensionsFast(videoUriString)
+                    if (dims != null && isActive) {
+                        withContext(Dispatchers.Main) {
+                            if (currentVideoUri == videoUriString) {
+                                videoParallaxRenderer?.setVideoDimensions(dims.first, dims.second)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val poster = synchronized(bitmapLock) { pageThumbnails[manualPageIndex] }
+
+            // Recycle canvas bitmaps to save memory while keeping cached poster
             synchronized(bitmapLock) {
                 pageBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
                 pageBitmaps.clear()
-                pageThumbnails.values.forEach { if (!it.isRecycled) it.recycle() }
+                pageThumbnails.values.forEach { if (it != poster && !it.isRecycled) it.recycle() }
                 pageThumbnails.clear()
+                if (poster != null) {
+                    pageThumbnails[manualPageIndex] = poster
+                }
                 pageFocalPoints.clear()
                 pageScrollOffsets.clear()
                 nextBitmap?.recycle()
@@ -620,10 +732,24 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 visualEffectNode?.discardDisplayList()
                 visualEffectNode = null
             }
-            System.gc()
 
             isWaitingForCleanSurface = false
-            releaseSurfaceFromHwui(surfaceHolder?.surface)
+            if (isFirstVideoInit) {
+                releaseSurfaceFromHwui(surfaceHolder?.surface)
+            }
+
+            if (parallaxEnabled) {
+                if (videoParallaxRenderer == null) {
+                    initVideoParallaxRenderer(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
+                } else {
+                    videoParallaxRenderer?.resetForNewVideo(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
+                }
+            } else {
+                videoParallaxRenderer?.release()
+                videoParallaxRenderer = null
+                videoOutputSurface = null
+            }
+
             startExoPlayerPlayback(videoUriString)
         }
 
@@ -652,10 +778,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     .setEnableDecoderFallback(true)
                 val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
                     .setBufferDurationsMs(
-                        1500,  // minBufferMs (default 50,000)
-                        5000,  // maxBufferMs (default 50,000)
-                        1000,  // bufferForPlaybackMs (default 2,500)
-                        1500   // bufferForPlaybackAfterRebufferMs (default 5,000)
+                        500,   // minBufferMs (faster startup)
+                        3000,  // maxBufferMs
+                        250,   // bufferForPlaybackMs (instant play)
+                        500    // bufferForPlaybackAfterRebufferMs
                     )
                     .setPrioritizeTimeOverSizeThresholds(true)
                     .build()
@@ -665,24 +791,34 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
                     videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
                     volume = if (soundEnabled) 1.0f else 0.0f
-                    if (surfaceHolder.surface?.isValid == true && !isSurfaceAttachedToPlayer) {
-                        setVideoSurfaceHolder(surfaceHolder)
-                        isSurfaceAttachedToPlayer = true
-                    }
+                    attachSurfaceToPlayer()
                     addListener(object : androidx.media3.common.Player.Listener {
                         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                             exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                            exoPlayer?.let { p ->
+                                val vs = p.videoSize
+                                applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
+                            }
                         }
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (playbackState == androidx.media3.common.Player.STATE_READY) {
                                 exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                                exoPlayer?.let { p ->
+                                    val vs = p.videoSize
+                                    applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
+                                }
                             }
                         }
                         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                             exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                            applyVideoSize(videoSize.width, videoSize.height, videoSize.unappliedRotationDegrees)
                         }
                         override fun onRenderedFirstFrame() {
                             exoPlayer?.videoScalingMode = androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                            exoPlayer?.let { p ->
+                                val vs = p.videoSize
+                                applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
+                            }
                             videoConflictRetryCount = 0
                         }
                         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -703,10 +839,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 }
             } else {
                 exoPlayer?.volume = if (soundEnabled) 1.0f else 0.0f
-                if (surfaceHolder.surface?.isValid == true && !isSurfaceAttachedToPlayer) {
-                    exoPlayer?.setVideoSurfaceHolder(surfaceHolder)
-                    isSurfaceAttachedToPlayer = true
-                }
+                attachSurfaceToPlayer()
             }
 
             exoPlayer?.let { player ->
@@ -717,6 +850,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     player.prepare()
                 } else {
                     player.seekTo(0)
+                }
+                val vs = player.videoSize
+                if (vs.width > 0 && vs.height > 0) {
+                    applyVideoSize(vs.width, vs.height, vs.unappliedRotationDegrees)
                 }
                 player.playWhenReady = (visible || isPreview)
                 if (visible || isPreview) {
@@ -756,6 +893,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             isPlayingVideo = false
             currentVideoUri = null
             lastPlayedVideoUri = null
+
+            videoParallaxRenderer?.release()
+            videoParallaxRenderer = null
+            videoOutputSurface = null
 
             releaseExoPlayer()
 
@@ -867,7 +1008,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             // Give other apps (WhatsApp, System, etc.) 8 seconds to finish booting first
                             delay(8000)
                         }
-                        loadWallpapersForPages()
+                        if (!isPlayingVideo && !isTransitioning) {
+                            loadWallpapersForPages()
+                        }
                     }
                 }
             }
@@ -945,10 +1088,29 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             // val oldManualPageCount = manualPageCount // DIHAPUS KARENA SUDAH ADA DI ATAS
             
             useFavoritesOnly = newUseFav
+            val oldParallaxEnabled = parallaxEnabled
             parallaxEnabled = prefs.getBoolean("parallax_enabled", false)
             val newStrength = prefs.getFloat("parallax_strength", 0.5f)
             val strengthChanged = (parallaxStrength != newStrength)
             parallaxStrength = newStrength
+
+            if (isPlayingVideo) {
+                if (oldParallaxEnabled != parallaxEnabled) {
+                    if (parallaxEnabled) {
+                        val cachedDims = currentVideoUri?.let { videoDimensionCache[it] }
+                        val poster = pageThumbnails[manualPageIndex]
+                        initVideoParallaxRenderer(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
+                    } else {
+                        videoParallaxRenderer?.release()
+                        videoParallaxRenderer = null
+                        videoOutputSurface = null
+                        isSurfaceAttachedToPlayer = false
+                        attachSurfaceToPlayer()
+                    }
+                } else if (strengthChanged) {
+                    videoParallaxRenderer?.updateOffsets(currentRoll, currentPitch, parallaxStrength)
+                }
+            }
 
             shakeEnabled = prefs.getBoolean("shake_enabled", false)
             val shakeSensitivity = prefs.getFloat("shake_sensitivity", 0.9f)
@@ -1125,8 +1287,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 // PARALLAX RECOVERY: Force RenderNode update because position changed
                 needsNodeUpdate = true
                 
-                // Only request draw if NOT transitioning
-                if (!isTransitioning) {
+                if (isPlayingVideo) {
+                    videoParallaxRenderer?.updateOffsets(currentRoll, currentPitch, parallaxStrength)
+                } else if (!isTransitioning) {
                     val now = System.currentTimeMillis()
                     val throttle = if (lightModeEnabled) 100L else sensorThrottleMs
                     if ((now - lastSensorDrawTime) >= throttle) {
@@ -1179,6 +1342,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             super.onDestroy()
             stopVideoWallpaper()
             releaseExoPlayer()
+            videoParallaxRenderer?.release()
+            videoParallaxRenderer = null
+            videoOutputSurface = null
             unregisterEngine(this)
             if (activeEngine == this) activeEngine = null
             engineScope.cancel()
@@ -1360,7 +1526,19 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             this.visible = visible
             if (visible || isPreview) {
                 if (isPlayingVideo && isServiceEnabled) {
-                    exoPlayer?.play()
+                    videoParallaxRenderer?.resume()
+                    exoPlayer?.let { player ->
+                        if (!isSurfaceAttachedToPlayer) {
+                            attachSurfaceToPlayer()
+                        }
+                        if (player.playbackState == androidx.media3.common.Player.STATE_IDLE || player.playerError != null) {
+                            currentVideoUri?.let { uri -> startExoPlayerPlayback(uri) }
+                        } else {
+                            player.play()
+                        }
+                    } ?: run {
+                        currentVideoUri?.let { uri -> startExoPlayerPlayback(uri) }
+                    }
                 }
                 // RESET IDLE TRACKER & TRANSITION SAFETY
                 hasRotatedWhileIdle = false
@@ -1443,6 +1621,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             } else {
                 // EXTREME BATTERY SAVING: Layar Mati = Stop Total
                 if (isPlayingVideo) {
+                    videoParallaxRenderer?.pause()
                     exoPlayer?.pause()
                 }
                 
@@ -1578,9 +1757,16 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     isWaitingForCleanSurface = false
                     videoRetryJob?.cancel()
                     startExoPlayerPlayback(currentVideoUri!!)
+                } else if (parallaxEnabled) {
+                    if (holder != null && holder.surface?.isValid == true) {
+                        if (videoParallaxRenderer == null) {
+                            initVideoParallaxRenderer()
+                        } else {
+                            videoParallaxRenderer?.updateSurface(holder, width, height)
+                        }
+                    }
                 } else if (exoPlayer != null && holder?.surface?.isValid == true && !isSurfaceAttachedToPlayer) {
-                    exoPlayer?.setVideoSurfaceHolder(holder)
-                    isSurfaceAttachedToPlayer = true
+                    attachSurfaceToPlayer()
                 }
             }
 
@@ -1604,11 +1790,20 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     isWaitingForCleanSurface = false
                     videoRetryJob?.cancel()
                     startExoPlayerPlayback(currentVideoUri!!)
-                } else if (exoPlayer != null) {
-                    if (!isSurfaceAttachedToPlayer) {
-                        exoPlayer?.setVideoSurfaceHolder(holder)
-                        isSurfaceAttachedToPlayer = true
+                } else if (parallaxEnabled) {
+                    val cachedDims = currentVideoUri?.let { videoDimensionCache[it] }
+                    val poster = pageThumbnails[manualPageIndex]
+                    initVideoParallaxRenderer(poster, cachedDims?.first ?: 0, cachedDims?.second ?: 0)
+                    if (exoPlayer == null) {
+                        startExoPlayerPlayback(currentVideoUri!!)
+                    } else {
+                        attachSurfaceToPlayer()
+                        if (visible || isPreview) {
+                            exoPlayer?.play()
+                        }
                     }
+                } else if (exoPlayer != null) {
+                    attachSurfaceToPlayer()
                     if (visible || isPreview) {
                         exoPlayer?.play()
                     }
@@ -1621,6 +1816,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             super.onSurfaceDestroyed(holder)
             isSurfaceAttachedToPlayer = false
+            videoParallaxRenderer?.release()
+            videoParallaxRenderer = null
+            videoOutputSurface = null
             if (exoPlayer != null) {
                 try {
                     exoPlayer?.clearVideoSurfaceHolder(holder)

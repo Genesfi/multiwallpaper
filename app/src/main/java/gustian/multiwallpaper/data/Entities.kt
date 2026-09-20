@@ -48,7 +48,9 @@ data class PresetEntity(
     val favoriteData: String, // Store full FavoriteImageEntity list as JSON string
     val blacklistData: String? = null, // Store full BlacklistedImageEntity list as JSON string
     val target: String = "HOME", // "HOME" or "LOCK"
-    val createdTime: Long = System.currentTimeMillis()
+    val createdTime: Long = System.currentTimeMillis(),
+    val imageCount: Int = 0,
+    val videoCount: Int = 0
 )
 
 @Entity(tableName = "blacklisted_images")

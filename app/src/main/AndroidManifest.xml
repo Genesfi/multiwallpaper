@@ -93,6 +93,21 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/wallpaper_control_widget_info" />
         </receiver>
+
+        <receiver
+            android:name=".MediaModeWidget"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="gustian.multiwallpaper.ACTION_TOGGLE_HOME" />
+                <action android:name="gustian.multiwallpaper.ACTION_TOGGLE_LOCK" />
+                <action android:name="gustian.multiwallpaper.ACTION_TOGGLE_TARGET" />
+                <action android:name="gustian.multiwallpaper.ACTION_TOGGLE_MODE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/media_mode_widget_info" />
+        </receiver>
     </application>
 
 </manifest>

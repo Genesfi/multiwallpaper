@@ -6,7 +6,9 @@
     android:targetCellWidth="1"
     android:targetCellHeight="1"
     android:previewImage="@drawable/ic_launcher_foreground"
-    android:resizeMode="none"
+    android:resizeMode="horizontal|vertical"
+    android:minResizeWidth="50dp"
+    android:minResizeHeight="50dp"
     android:updatePeriodMillis="0"
     android:widgetCategory="home_screen">
 </appwidget-provider>

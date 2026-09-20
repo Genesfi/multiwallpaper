@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import gustian.multiwallpaper.data.*
+import gustian.multiwallpaper.MediaModeWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -718,6 +719,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             scanFolders()
         }
         triggerReload()
+        try {
+            MediaModeWidget.updateAllWidgets(getApplication())
+        } catch (e: Exception) {
+            Log.e("HomeViewModel", "Failed to update MediaModeWidget", e)
+        }
     }
 
     fun setVideoSoundEnabled(enabled: Boolean) {
@@ -1070,6 +1076,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val blAdapter = moshi.adapter<List<BlacklistedImageEntity>>(blType)
         val blJson = blAdapter.toJson(currentBlacklist)
 
+        val currentImages = _scannedImages.value
+        val imgCount = currentImages.count { !it.isVideo }
+        val vidCount = currentImages.count { it.isVideo }
+
         val existingBackup = presetDao.getAllPresets(targetName).first().find { it.name == "System_AutoBackup" }
         
         if (existingBackup != null) {
@@ -1077,6 +1087,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 folderUris = currentFolders,
                 favoriteData = favJson,
                 blacklistData = blJson,
+                imageCount = imgCount,
+                videoCount = vidCount,
                 createdTime = System.currentTimeMillis()
             ))
         } else {
@@ -1086,7 +1098,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 folderUris = currentFolders,
                 favoriteData = favJson,
                 blacklistData = blJson,
-                target = targetName
+                target = targetName,
+                imageCount = imgCount,
+                videoCount = vidCount
             ))
         }
     }
@@ -1096,7 +1110,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val currentFolders = folderDao.getAllFoldersSync(targetName).map { it.uriString }
         val currentFavs = favoriteDao.getAllFavoritesSync(targetName)
         val currentBlacklist = blacklistedDao.getAllBlacklistedSync()
-        val thumb = currentFavs.firstOrNull()?.uriString ?: _scannedImages.value.firstOrNull()?.uriString
+        val currentImages = _scannedImages.value
+        val imgCount = currentImages.count { !it.isVideo }
+        val vidCount = currentImages.count { it.isVideo }
+        val thumb = currentFavs.firstOrNull()?.uriString ?: currentImages.firstOrNull()?.uriString
 
         val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
         
@@ -1117,6 +1134,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 favoriteData = favJson,
                 blacklistData = blJson,
                 target = targetName,
+                imageCount = imgCount,
+                videoCount = vidCount,
                 createdTime = System.currentTimeMillis()
             )
             presetDao.updatePreset(updated)
@@ -1127,7 +1146,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 folderUris = currentFolders,
                 favoriteData = favJson,
                 blacklistData = blJson,
-                target = targetName
+                target = targetName,
+                imageCount = imgCount,
+                videoCount = vidCount
             )
             presetDao.insertPreset(preset)
         }

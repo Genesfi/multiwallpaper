@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_media_card_bg"
+    android:gravity="center"
+    android:orientation="horizontal"
+    android:padding="4dp">
+
+    <!-- HOME TOGGLE BUTTON (1-Tap: Photo <-> Video) -->
+    <LinearLayout
+        android:id="@+id/btn_home_toggle"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:background="@drawable/widget_pill_bg"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:padding="6dp">
+
+        <ImageView
+            android:id="@+id/img_home_icon"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:contentDescription="Home Screen"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_widget_home" />
+
+        <ImageView
+            android:id="@+id/img_home_mode"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_marginStart="8dp"
+            android:contentDescription="Home Media Mode"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_widget_photo" />
+    </LinearLayout>
+
+    <ImageView
+        android:layout_width="1dp"
+        android:layout_height="20dp"
+        android:layout_marginStart="3dp"
+        android:layout_marginEnd="3dp"
+        android:contentDescription="@null"
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_divider" />
+
+    <!-- LOCK TOGGLE BUTTON (1-Tap: Photo <-> Video) -->
+    <LinearLayout
+        android:id="@+id/btn_lock_toggle"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:background="@drawable/widget_pill_bg"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:padding="6dp">
+
+        <ImageView
+            android:id="@+id/img_lock_icon"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:contentDescription="Lock Screen"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_widget_lock" />
+
+        <ImageView
+            android:id="@+id/img_lock_mode"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_marginStart="8dp"
+            android:contentDescription="Lock Media Mode"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_widget_photo" />
+    </LinearLayout>
+
+</LinearLayout>
