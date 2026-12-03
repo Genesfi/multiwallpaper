@@ -173,6 +173,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var xStep = 0f
         
         private var isStaticLauncher = false
+        private val isAutoLauncherScrolling: Boolean
+            get() = manualPageCount == 0 && !isStaticLauncher && xStep > 0f
         private var lastSuggestedWidth = -1
 
         private var lastX = 0f
@@ -655,6 +657,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var manualPageCount = 0 // 0 means auto-detect
         private var panoramicScrollEnabled = false
         private var maxPanoramicSpan = 3
+        private var smartPanoramaEnabled = false
         private var isServiceEnabled = true
         private var mediaMode = "PHOTO_ONLY" // "PHOTO_ONLY", "VIDEO_ONLY"
         private var videoSoundEnabled = false
@@ -1151,16 +1154,23 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             // 1. CORE MODE DETECTION (Must be first!)
             val oldManualPageCount = manualPageCount
             val oldPanoramicScrollEnabled = panoramicScrollEnabled
+            val oldSmartPanoramaEnabled = smartPanoramaEnabled
             manualPageCount = prefs.getInt("manual_page_count", 0)
             isStaticLauncher = manualPageCount > 0
             panoramicScrollEnabled = prefs.getBoolean("panoramic_scroll_enabled", false)
             maxPanoramicSpan = prefs.getInt("max_panoramic_span", 3)
+            smartPanoramaEnabled = prefs.getBoolean("smart_panorama_enabled", false)
             val newServiceEnabled = prefs.getBoolean("service_enabled", true)
             val serviceStatusChanged = isServiceEnabled != newServiceEnabled
             isServiceEnabled = newServiceEnabled
             
             if (manualPageCount > 0) {
-                detectedPages = manualPageCount
+                val keepDynamicSmartPages = smartPanoramaEnabled && panoramicScrollEnabled && !prefsName.contains("lock") &&
+                    oldManualPageCount == manualPageCount && oldPanoramicScrollEnabled == panoramicScrollEnabled &&
+                    oldSmartPanoramaEnabled == smartPanoramaEnabled && detectedPages > 0
+                if (!keepDynamicSmartPages) {
+                    detectedPages = manualPageCount
+                }
             }
 
             val newUseFav = prefs.getBoolean("use_favorites_only", false)
@@ -1242,6 +1252,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             isStaticLauncher = manualPageCount > 0
             panoramicScrollEnabled = prefs.getBoolean("panoramic_scroll_enabled", false)
             maxPanoramicSpan = prefs.getInt("max_panoramic_span", 3)
+            smartPanoramaEnabled = prefs.getBoolean("smart_panorama_enabled", false)
 
             val oldMediaMode = mediaMode
             val readMode = prefs.getString("media_mode", "PHOTO_ONLY") ?: "PHOTO_ONLY"
@@ -1287,9 +1298,14 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 return
             }
 
-            if (useFavChanged || forceReload || mediaModeChanged || oldQuality != wallpaperQuality || sortOrderChanged || oldManualPageCount != manualPageCount || oldPanoramicScrollEnabled != panoramicScrollEnabled || serviceStatusChanged) {
+            if (useFavChanged || forceReload || mediaModeChanged || oldQuality != wallpaperQuality || sortOrderChanged || oldManualPageCount != manualPageCount || oldPanoramicScrollEnabled != panoramicScrollEnabled || oldSmartPanoramaEnabled != smartPanoramaEnabled || serviceStatusChanged) {
                 if (manualPageCount > 0) {
-                    detectedPages = manualPageCount
+                    val keepDynamicSmartPages = smartPanoramaEnabled && panoramicScrollEnabled && !prefsName.contains("lock") &&
+                        oldManualPageCount == manualPageCount && oldPanoramicScrollEnabled == panoramicScrollEnabled &&
+                        oldSmartPanoramaEnabled == smartPanoramaEnabled && detectedPages > 0 && !forceReload
+                    if (!keepDynamicSmartPages) {
+                        detectedPages = manualPageCount
+                    }
                 }
                 
                 // CRITICAL: Always clean previous video/photo state when mediaMode changes
@@ -1309,7 +1325,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 }
 
                 // BYPASS DEBOUNCE for critical mode changes
-                if (oldPanoramicScrollEnabled != panoramicScrollEnabled || forceReload || mediaModeChanged || serviceStatusChanged) {
+                if (oldPanoramicScrollEnabled != panoramicScrollEnabled || oldSmartPanoramaEnabled != smartPanoramaEnabled || forceReload || mediaModeChanged || serviceStatusChanged) {
                     lastLoadRequestTime = 0L
                 }
                 needsNodeUpdate = true
@@ -2319,7 +2335,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 }
                 if (detectedPages <= 1) return@launch
                 
-                val rawCandidates = getNextWallpaperUriBatch(detectedPages * 2)
+                val candidateFetchCount = (maxOf(detectedPages, manualPageCount) * 2).coerceAtLeast(detectedPages + 12)
+                val rawCandidates = getNextWallpaperUriBatch(candidateFetchCount)
                 val displayedUris = synchronized(bitmapLock) { pageUris.values.filter { it.isNotBlank() && it != "Loading..." }.toSet() }
                 val filteredCandidates = rawCandidates.filter { !displayedUris.contains(it) }.toMutableList()
                 val candidates = if (filteredCandidates.isNotEmpty()) filteredCandidates else rawCandidates.toMutableList()
@@ -2379,6 +2396,22 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 // --- CONSOLIDATED 3-LAYER LOADING (Instant + Consistent) ---
                 // We process pages in priority order, handling Thumbnail then HQ for the SAME URI
                 if (panoramicScrollEnabled && !prefsName.contains("lock")) {
+                    if (smartPanoramaEnabled) {
+                        val anchorSpan = synchronized(bitmapLock) {
+                            val b = pageBitmaps[startIdx]
+                            var count = 1
+                            if (b != null) {
+                                for (k in 1 until maxPanoramicSpan) {
+                                    val p = (startIdx + k) % detectedPages.coerceAtLeast(1)
+                                    if (p == startIdx) break
+                                    if (pageBitmaps[p] == b && pageUris[p] == pageUris[startIdx]) count++ else break
+                                }
+                            }
+                            maxOf(count, nextSpan)
+                        }
+                        packSmartPanoramaPages(startIdx, anchorSpan, candidates, isRefreshMode = true)
+                        return@launch
+                    }
                     Log.d("MW_DEBUG", "[$prefsName] refreshOtherPages: Starting UNIFIED Pano fill...")
                     var i = 0
                     while (i < fillOrder.size && isActive && visible) {
@@ -2413,9 +2446,19 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         // 2. HQ UPGRADE (Stage B) - SAME URI
                         val b = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), surfaceWidth, surfaceHeight, isBackground = true)
                         if (b != null) {
-                            val span = calculateSmartSpan(b.width, b.height, p, maxPanoramicSpan)
+                            val span = synchronized(bitmapLock) {
+                                calculateSmartSpan(b.width, b.height, p, maxPanoramicSpan, occupiedIndices = protectedIndices)
+                            }
+                            val absDiff = kotlin.math.abs(p - manualPageIndex)
+                            val distFromActive = minOf(absDiff, detectedPages.coerceAtLeast(1) - absDiff)
+                            val wakeElapsed = System.currentTimeMillis() - lastWakeUpTime
                             val focal = if (span == 1 && smartCropEnabled) {
-                                SmartCropEngine.getCachedFocalPoint(nextUri!!, prefsName, applicationContext)
+                                val cached = SmartCropEngine.getCachedFocalPoint(nextUri!!, prefsName, applicationContext)
+                                if (cached != null) {
+                                    cached
+                                } else if (distFromActive <= 1 && !isBootPhase && (isPreview || !visible || wakeElapsed >= 600L)) {
+                                    SmartCropEngine.detectFocalPoint(b, nextUri!!, prefsName, applicationContext, engineScope, isBackground = false)
+                                } else null
                             } else null
                             
                             withContext(Dispatchers.Main) {
@@ -2660,7 +2703,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     var span = 1
                     var scrollOffset: Float? = null
                     if (panoramicScrollEnabled && !prefsName.contains("lock")) {
-                        span = calculateSmartSpan(rawBmp!!.width, rawBmp!!.height, manualPageIndex, maxPanoramicSpan)
+                        span = calculateSmartSpan(rawBmp!!.width, rawBmp!!.height, manualPageIndex, maxPanoramicSpan, occupiedIndices = setOf(manualPageIndex))
                         if (span > 1) scrollOffset = 0f // Start from left segment for the active page
                     }
 
@@ -2740,7 +2783,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     var span = 1
                     var scrollOffset: Float? = null
                     if (panoramicScrollEnabled && !prefsName.contains("lock")) {
-                        span = calculateSmartSpan(rawBmp!!.width, rawBmp!!.height, manualPageIndex, maxPanoramicSpan)
+                        span = calculateSmartSpan(rawBmp!!.width, rawBmp!!.height, manualPageIndex, maxPanoramicSpan, occupiedIndices = setOf(manualPageIndex))
                         if (span > 1) scrollOffset = 0f // Start from left segment for the active page
                     }
 
@@ -3006,7 +3049,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         return@launch
                     }
 
-                    val batchSize = (detectedPages * 3).coerceIn(12, 40).coerceAtMost(total)
+                    val batchSize = (maxOf(detectedPages, manualPageCount) * 3).coerceIn(12, 50).coerceAtMost(total)
                     val uriCandidates = getNextWallpaperUriBatch(batchSize, effectiveTarget, total).toMutableList()
                     if (uriCandidates.isEmpty()) {
                         Log.w("MW_DEBUG", "[$prefsName] No unique candidates found after history check. Stopping load.")
@@ -3061,18 +3104,15 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         
                         var span = 1
                         if (b != null && panoramicScrollEnabled && !prefsName.contains("lock")) {
-                            // First page is special: we allow it to take full target span since it's the anchor
-                            val imgRatio = b.width.toFloat() / b.height.toFloat()
-                            val screenRatio = surfaceWidth.toFloat() / surfaceHeight.toFloat()
-                            val spanFactor = (imgRatio / screenRatio).coerceIn(1.0f, maxPanoramicSpan.toFloat())
-                            span = when {
-                                spanFactor > 2.1f -> 3
-                                spanFactor > 1.1f -> 2
-                                else -> 1
-                            }.coerceAtMost(maxPanoramicSpan)
-                            
-                            // Clamp to detected pages to avoid over-spanning
-                            span = span.coerceAtMost(detectedPages)
+                            // First page is special: we allow it to take full target span since it's the anchor.
+                            // In launcher-driven Auto mode, avoid wrapping a panorama past the rightmost launcher screen.
+                            val maxLinearAnchor = if (isAutoLauncherScrolling) {
+                                (detectedPages - manualPageIndex).coerceAtLeast(1)
+                            } else {
+                                detectedPages.coerceAtLeast(1)
+                            }
+                            span = computeIdealSpan(b.width, b.height, maxPanoramicSpan)
+                                .coerceAtMost(maxLinearAnchor)
                         }
                         
                         val isNearWake = !isPreview && (isBootPhase || (visible && (System.currentTimeMillis() - lastWakeUpTime) < 600L))
@@ -3138,6 +3178,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
                     // --- UNIFIED PANORAMIC LOADING (Atomic & Faster) ---
                     if (panoramicScrollEnabled && !prefsName.contains("lock")) {
+                        if (smartPanoramaEnabled) {
+                            packSmartPanoramaPages(manualPageIndex, firstSpan, uriCandidates, isRefreshMode = false)
+                        } else {
                         val filledIndices = mutableSetOf<Int>()
                         synchronized(bitmapLock) { 
                             for (i in 0 until firstSpan) filledIndices.add((manualPageIndex + i) % detectedPages) 
@@ -3228,6 +3271,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             }
                             iIdx++
                             delay(50)
+                        }
                         }
                     } else {
                         // ORIGINAL PARALLEL LOGIC (Now Consistent)
@@ -3433,10 +3477,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                             pageFocalPoints[idx] = prevFocal
                                             
                                             // SMART STEP: Calculate step from actual image dimensions
-                                            val imgRatio = prevB.width.toFloat() / prevB.height.toFloat()
-                                            val screenRatio = surfaceWidth.toFloat() / surfaceHeight.toFloat()
-                                            val spanFactor = (imgRatio / screenRatio).coerceIn(1.0f, maxPanoramicSpan.toFloat())
-                                            val span = if (spanFactor > 1.1f) spanFactor.roundToInt().coerceIn(2, maxPanoramicSpan) else 1
+                                            val span = computeIdealSpan(prevB.width, prevB.height, maxPanoramicSpan)
                                             val step = if (span > 1) 1f / (span - 1).toFloat() else 0.5f
                                             
                                             pageScrollOffsets[idx] = (prevScroll + step).coerceAtMost(1.0f)
@@ -3481,10 +3522,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             if (b != null) {
                                 var span = 1
                                 if (panoramicScrollEnabled && !prefsName.contains("lock")) {
-                                    val imgRatio = b.width.toFloat() / b.height.toFloat()
-                                    val screenRatio = surfaceWidth.toFloat() / surfaceHeight.toFloat()
-                                    val spanFactor = (imgRatio / screenRatio).coerceIn(1.0f, maxPanoramicSpan.toFloat())
-                                    span = if (spanFactor > 1.1f) spanFactor.roundToInt().coerceIn(2, maxPanoramicSpan) else 1
+                                    span = computeIdealSpan(b.width, b.height, maxPanoramicSpan)
                                     
                                     // SMART PANO FIT: Only use pano if the next page is ALSO empty/repairable
                                     if (span > 1) {
@@ -4681,35 +4719,206 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             dR.set(maxOf(0f, cX), maxOf(0f, cY), minOf(w.toFloat(), cX + ow), minOf(h.toFloat(), cY + oh))
         }
 
-        private fun calculateSmartSpan(imgWidth: Int, imgHeight: Int, startIdx: Int, maxAllowed: Int, isGapRepair: Boolean = false): Int {
-            if (!panoramicScrollEnabled || prefsName.contains("lock")) return 1
-            
+        private suspend fun packSmartPanoramaPages(
+            anchorIndex: Int,
+            anchorSpan: Int,
+            candidates: MutableList<String>,
+            isRefreshMode: Boolean
+        ) {
+            val basePages = (if (manualPageCount > 0) manualPageCount else detectedPages).coerceAtLeast(1)
+            val startIdx = anchorIndex.coerceAtLeast(0)
+            val isFixedLauncherPages = isAutoLauncherScrolling
+            val safeAnchorSpan = anchorSpan.coerceIn(1, maxPanoramicSpan)
+            val maxSmartPages = if (isFixedLauncherPages) basePages else maxOf(basePages + 5, startIdx + safeAnchorSpan)
+            val maxSkipAttempts = if (isFixedLauncherPages) 16 else 6
+
+            // Handle any pages at 0..startIdx-1 that belong to a wrapped anchor panorama
+            var wrappedPreCount = 0
+            synchronized(bitmapLock) {
+                val anchorBmp = pageBitmaps[startIdx]
+                val anchorUri = pageUris[startIdx]
+                if (anchorBmp != null && startIdx > 0) {
+                    while (wrappedPreCount < startIdx && pageBitmaps[wrappedPreCount] == anchorBmp && pageUris[wrappedPreCount] == anchorUri) {
+                        wrappedPreCount++
+                    }
+                }
+            }
+            val effectiveTailStart = (startIdx + (safeAnchorSpan - wrappedPreCount).coerceAtLeast(1))
+
+            suspend fun decodeAndPlaceRange(startCursor: Int, targetLimit: Int, allowExpand: Boolean): Int {
+                var cursor = startCursor
+                val skippedUris = mutableListOf<String>()
+                while (cursor < targetLimit && kotlin.coroutines.coroutineContext.isActive && (visible || isPreview || !isRefreshMode)) {
+                    if (isSwiping || isSwipeAnimating) yield()
+                    var nextUri: String? = null
+                    synchronized(pageUris) {
+                        val prevPageUri = pageUris[(cursor - 1).coerceAtLeast(0)]
+                        val prevPageFolder = prevPageUri?.let { Uri.parse(it).path?.substringBeforeLast('/') }
+                        val candIdx = if (smartAdjacencyEnabled && prevPageFolder != null) {
+                            candidates.indexOfFirst { Uri.parse(it).path?.substringBeforeLast('/') != prevPageFolder }
+                        } else -1
+                        nextUri = if (candIdx != -1) candidates.removeAt(candIdx) else if (candidates.isNotEmpty()) candidates.removeAt(0) else null
+                    }
+                    if (nextUri == null && !allowExpand && skippedUris.isNotEmpty()) {
+                        nextUri = skippedUris.removeAt(0)
+                    }
+                    val uri = nextUri ?: break
+
+                    val b = withContext(Dispatchers.IO) { decodeSampledBitmapFromUri(Uri.parse(uri), surfaceWidth, surfaceHeight, isBackground = true) }
+                    if (b == null) {
+                        addToHistory(uri)
+                        continue
+                    }
+
+                    val idealSpan = computeIdealSpan(b.width, b.height, maxPanoramicSpan)
+                    val projectedEnd = cursor + idealSpan
+
+                    val actualSpan = when {
+                        projectedEnd <= targetLimit -> idealSpan
+                        allowExpand && projectedEnd <= maxSmartPages -> idealSpan
+                        !allowExpand -> {
+                            if (skippedUris.size < maxSkipAttempts && candidates.isNotEmpty()) {
+                                b.recycle()
+                                skippedUris.add(uri)
+                                continue
+                            }
+                            (targetLimit - cursor).coerceAtLeast(1)
+                        }
+                        else -> {
+                            b.recycle()
+                            skippedUris.add(uri)
+                            break
+                        }
+                    }
+
+                    val absDiff = kotlin.math.abs(cursor - manualPageIndex)
+                    val distFromActive = minOf(absDiff, maxOf(detectedPages, cursor + actualSpan).coerceAtLeast(1) - absDiff)
+                    val wakeElapsed = System.currentTimeMillis() - lastWakeUpTime
+                    val focal = if (actualSpan == 1 && smartCropEnabled) {
+                        val cached = SmartCropEngine.getCachedFocalPoint(uri, prefsName, applicationContext)
+                        if (cached != null) {
+                            cached
+                        } else if (distFromActive <= 1 && !isBootPhase && (isPreview || !visible || wakeElapsed >= 600L)) {
+                            SmartCropEngine.detectFocalPoint(b, uri, prefsName, applicationContext, engineScope, isBackground = false)
+                        } else null
+                    } else null
+
+                    var placed = false
+                    withContext(Dispatchers.Main) {
+                        synchronized(bitmapLock) {
+                            val hitsActivePage = isRefreshMode && (0 until actualSpan).any { j ->
+                                val tp = cursor + j
+                                tp == manualPageIndex && pageBitmaps[tp] != null
+                            }
+                            if (hitsActivePage) {
+                                b.recycle()
+                            } else {
+                                for (j in 0 until actualSpan) {
+                                    val targetP = cursor + j
+                                    val old = pageBitmaps[targetP]
+                                    pageBitmaps[targetP] = b
+                                    pageUris[targetP] = uri
+                                    pageFocalPoints[targetP] = focal
+                                    pageScrollOffsets[targetP] = if (actualSpan > 1) j.toFloat() / (actualSpan - 1).toFloat() else null
+                                    pageThumbnails[targetP]?.recycle()
+                                    pageThumbnails.remove(targetP)
+                                    if (old != b && old != null && !pageBitmaps.values.any { it == old }) {
+                                        old.recycle()
+                                    }
+                                }
+                                placed = true
+                                needsNodeUpdate = true
+                            }
+                        }
+                        if (placed) requestDraw()
+                    }
+                    if (placed) {
+                        if (focal == null && actualSpan == 1 && smartCropEnabled) {
+                            scheduleAsyncFocalDetection(cursor, b, uri, delayMs = 0L)
+                        }
+                        addToHistory(uri)
+                        cursor += actualSpan
+                    } else {
+                        cursor++
+                    }
+                    delay(if (isBootPhase) 80L else 40L)
+                }
+                if (skippedUris.isNotEmpty()) {
+                    synchronized(pageUris) { candidates.addAll(0, skippedUris) }
+                }
+                return cursor
+            }
+
+            val tailEnd = decodeAndPlaceRange(effectiveTailStart, basePages, allowExpand = !isFixedLauncherPages)
+            if (wrappedPreCount < startIdx) {
+                decodeAndPlaceRange(wrappedPreCount, startIdx, allowExpand = false)
+            }
+
+            val finalTotalPages = if (isFixedLauncherPages) basePages else tailEnd.coerceAtLeast(effectiveTailStart).coerceAtLeast(1)
+            withContext(Dispatchers.Main) {
+                synchronized(bitmapLock) {
+                    detectedPages = finalTotalPages
+                    if (manualPageIndex >= detectedPages) {
+                        manualPageIndex = (detectedPages - 1).coerceAtLeast(0)
+                    }
+                    val obsoleteKeys = pageBitmaps.keys.filter { it >= finalTotalPages }
+                    for (k in obsoleteKeys) {
+                        val old = pageBitmaps.remove(k)
+                        pageUris.remove(k)
+                        pageFocalPoints.remove(k)
+                        pageScrollOffsets.remove(k)
+                        pageThumbnails.remove(k)?.recycle()
+                        if (old != null && !pageBitmaps.values.any { it == old }) {
+                            old.recycle()
+                        }
+                    }
+                    needsNodeUpdate = true
+                }
+                requestDraw()
+                if (isFixedLauncherPages) {
+                    Log.i("MW_DEBUG", "[$prefsName] [SmartPanorama] Auto launcher mode: Packed $finalTotalPages fixed launcher pages")
+                } else {
+                    Log.i("MW_DEBUG", "[$prefsName] [SmartPanorama] Packed $finalTotalPages pages (base=$basePages, max=$maxSmartPages)")
+                }
+            }
+        }
+
+        private fun computeIdealSpan(imgWidth: Int, imgHeight: Int, maxAllowed: Int): Int {
+            if (!panoramicScrollEnabled || prefsName.contains("lock") || imgWidth <= 0 || imgHeight <= 0 || surfaceWidth <= 0 || surfaceHeight <= 0) return 1
             val imgRatio = imgWidth.toFloat() / imgHeight.toFloat()
             val screenRatio = surfaceWidth.toFloat() / surfaceHeight.toFloat()
-            val spanFactor = (imgRatio / screenRatio).coerceIn(1.0f, maxPanoramicSpan.toFloat())
-            
-            // 1. REVISED THRESHOLDS (More sensitive to user preference)
-            var targetSpan = when {
-                spanFactor > 2.1f -> 3
-                spanFactor > 1.1f -> 2
-                else -> 1
-            }
-            
-            // Limit by global max setting
-            targetSpan = targetSpan.coerceAtMost(maxAllowed)
+            val spanFactor = (imgRatio / screenRatio).coerceIn(1.0f, maxAllowed.toFloat())
+            return if (spanFactor > 1.1f) spanFactor.roundToInt().coerceIn(2, maxAllowed) else 1
+        }
+
+        private fun calculateSmartSpan(
+            imgWidth: Int,
+            imgHeight: Int,
+            startIdx: Int,
+            maxAllowed: Int,
+            isGapRepair: Boolean = false,
+            occupiedIndices: Set<Int>? = null
+        ): Int {
+            val targetSpan = computeIdealSpan(imgWidth, imgHeight, maxAllowed)
             if (targetSpan <= 1) return 1
             
             // 2. CONTIGUOUS SLOT CHECK
             var availableSlots = 1
+            val linearLauncherMode = isAutoLauncherScrolling
             for (i in 1 until targetSpan) {
+                if (linearLauncherMode && startIdx + i >= detectedPages) break
                 val nextIdx = (startIdx + i) % detectedPages
                 if (nextIdx == manualPageIndex) break
                 
-                val isBusy = synchronized(bitmapLock) {
-                    val b = pageBitmaps[nextIdx]
-                    // REPAIR OPTIMIZATION: If we are repairing, we can overwrite "broken" or empty slots
-                    // But if it's a healthy bitmap, we respect it.
-                    b != null && !b.isRecycled
+                val isBusy = if (occupiedIndices != null) {
+                    occupiedIndices.contains(nextIdx)
+                } else {
+                    synchronized(bitmapLock) {
+                        val b = pageBitmaps[nextIdx]
+                        // REPAIR OPTIMIZATION: If we are repairing, we can overwrite "broken" or empty slots
+                        // But if it's a healthy bitmap, we respect it.
+                        b != null && !b.isRecycled
+                    }
                 }
                 if (isBusy && !isGapRepair) break
                 availableSlots++

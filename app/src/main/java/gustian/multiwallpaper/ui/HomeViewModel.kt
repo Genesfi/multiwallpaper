@@ -291,6 +291,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _maxPanoramicSpan = MutableStateFlow(3)
     val maxPanoramicSpan = _maxPanoramicSpan.asStateFlow()
 
+    private val _smartPanoramaEnabled = MutableStateFlow(false)
+    val smartPanoramaEnabled = _smartPanoramaEnabled.asStateFlow()
+
     private val _filterType = MutableStateFlow("NONE")
     val filterType = _filterType.asStateFlow()
 
@@ -403,6 +406,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _manualPageCount.value = prefs.getInt("manual_page_count", 0)
         _panoramicScrollEnabled.value = prefs.getBoolean("panoramic_scroll_enabled", false)
         _maxPanoramicSpan.value = prefs.getInt("max_panoramic_span", 3)
+        _smartPanoramaEnabled.value = prefs.getBoolean("smart_panorama_enabled", false)
         _filterType.value = prefs.getString("filter_type", "NONE") ?: "NONE"
         _filterColor1.value = prefs.getInt("filter_color_1", 0xFF000000.toInt())
         _filterColor2.value = prefs.getInt("filter_color_2", 0xFFFFFFFF.toInt())
@@ -462,6 +466,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             putInt("manual_page_count", otherPrefs.getInt("manual_page_count", 0))
             putBoolean("panoramic_scroll_enabled", otherPrefs.getBoolean("panoramic_scroll_enabled", false))
             putInt("max_panoramic_span", otherPrefs.getInt("max_panoramic_span", 3))
+            putBoolean("smart_panorama_enabled", otherPrefs.getBoolean("smart_panorama_enabled", false))
             putBoolean("force_reload_trigger", true)
             apply()
         }
@@ -500,6 +505,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             ?.putBoolean("force_reload_trigger", true)
             ?.apply()
         _maxPanoramicSpan.value = span
+    }
+
+    fun setSmartPanoramaEnabled(enabled: Boolean) {
+        currentPrefs?.edit()
+            ?.putBoolean("smart_panorama_enabled", enabled)
+            ?.putBoolean("force_reload_trigger", true)
+            ?.apply()
+        _smartPanoramaEnabled.value = enabled
     }
 
     private var scanJob: Job? = null

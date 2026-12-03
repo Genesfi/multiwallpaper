@@ -1757,7 +1757,7 @@ private enum class SettingsCategory(
     MEDIA_ROTATION(
         "Media, Pages & Rotation",
         Icons.Default.Slideshow,
-        "display mode photo video sound audio page count panoramic wide max pages interval timing transition slide fade tumble zoom cut speed rotation order history limit cooldown view history"
+        "display mode photo video sound audio page count panoramic wide max pages smart panorama fit interval timing transition slide fade tumble zoom cut speed rotation order history limit cooldown view history"
     ),
     AI_MOTION(
         "AI Smart Crop & Motion",
@@ -1821,6 +1821,7 @@ private fun SettingsScreen(
     val manualPageCount by viewModel.manualPageCount.collectAsState()
     val panoramicScrollEnabled by viewModel.panoramicScrollEnabled.collectAsState()
     val maxPanoramicSpan by viewModel.maxPanoramicSpan.collectAsState()
+    val smartPanoramaEnabled by viewModel.smartPanoramaEnabled.collectAsState()
     val smartAdjacencyEnabled by viewModel.smartAdjacencyEnabled.collectAsState()
     val blurRadius by viewModel.blurRadius.collectAsState()
     val dimIntensity by viewModel.dimIntensity.collectAsState()
@@ -2272,6 +2273,14 @@ private fun SettingsScreen(
                                 steps = 8
                             )
                             Text("$maxPanoramicSpan Pages max", style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.End))
+                            
+                            Spacer(modifier = Modifier.height(8.dp))
+                            SettingRow(
+                                title = "Smart Panorama Page Fit",
+                                subtitle = "Auto-adjust total pages (expand/trim) so wide panoramas fit full without cropping",
+                                checked = smartPanoramaEnabled,
+                                onCheckedChange = { viewModel.setSmartPanoramaEnabled(it) }
+                            )
                         }
                     }
                 }
