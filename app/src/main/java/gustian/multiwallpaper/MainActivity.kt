@@ -1301,8 +1301,8 @@ fun GalleryScreen(viewModel: HomeViewModel) {
     val searchQuery by viewModel.gallerySearchQuery.collectAsState()
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
 
-    var selectedImgUri by remember { mutableStateOf<String?>(null) }
-    var activeFolderUri by remember { mutableStateOf<String?>(null) }
+    var viewerOpenIndex by remember { mutableStateOf<Int?>(null) }
+    val allFlattenedImgs = remember(allGrouped) { allGrouped.flatMap { it.second } }
     
     var currentPage by remember { mutableIntStateOf(1) }
     val itemsPerPage = 20
@@ -1332,6 +1332,7 @@ fun GalleryScreen(viewModel: HomeViewModel) {
     }
 
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedCount = expanded.values.count { it }
     
     Column(modifier = Modifier.fillMaxSize()) {
         TargetSwitcher(
@@ -1341,87 +1342,114 @@ fun GalleryScreen(viewModel: HomeViewModel) {
 
         if (isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.weight(1f),
-            beyondViewportPageCount = 1,
-            userScrollEnabled = true,
-            key = { page -> "page_$page" } // Help Pager keep track
-        ) { page ->
-            val pageIndex = page + 1
-            // Use key(allGrouped) to force re-calculation if allGrouped changes (sorting/filtering)
-            val pagedGroups = remember(allGrouped, pageIndex) {
-                allGrouped
-                    .drop((pageIndex - 1) * itemsPerPage)
-                    .take(itemsPerPage)
-            }
-
-            LazyColumn(
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            HorizontalPager(
+                state = pagerState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                pagedGroups.forEach { (uri, imgs) ->
-                    val isExp = expanded[uri] ?: false
-                    val anyFav = imgs.any { it.isFavorite }
-                    val isSelected = selectedFolderUris.contains(uri)
-                    
-                    item(key = uri) {
-                        val name = remember(uri) { 
-                            val u = try { Uri.parse(uri) } catch (e: Exception) { null }
-                            if (u?.scheme == "file") java.io.File(u.path ?: "").name 
-                            else Uri.decode(uri).split("/").lastOrNull() ?: "Folder" 
-                        }
-                        Card(
-                            modifier = Modifier.combinedClickable(
-                                onClick = { 
-                                    if (selectedFolderUris.isNotEmpty()) viewModel.toggleGalleryFolderSelection(uri) 
-                                    else expanded[uri] = !(expanded[uri] ?: false)
-                                },
-                                onLongClick = { viewModel.toggleGalleryFolderSelection(uri) }
-                            ),
-                            border = BorderStroke(1.dp, if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-                            colors = CardDefaults.cardColors(containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
-                        ) {
-                            Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (selectedFolderUris.isNotEmpty()) Checkbox(isSelected, { viewModel.toggleGalleryFolderSelection(uri) })
-                                val photoCount = remember(imgs) { imgs.count { !it.isVideo } }
-                                val videoCount = remember(imgs) { imgs.count { it.isVideo } }
+                beyondViewportPageCount = 1,
+                userScrollEnabled = true,
+                key = { page -> "page_$page" } // Help Pager keep track
+            ) { page ->
+                val pageIndex = page + 1
+                // Use key(allGrouped) to force re-calculation if allGrouped changes (sorting/filtering)
+                val pagedGroups = remember(allGrouped, pageIndex) {
+                    allGrouped
+                        .drop((pageIndex - 1) * itemsPerPage)
+                        .take(itemsPerPage)
+                }
 
-                                Box(modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
-                                    val firstImg = imgs.firstOrNull()
-                                    if (firstImg != null) {
-                                        AsyncImage(model = Uri.parse(firstImg.uriString), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                                    } else {
-                                        Icon(if (isExp) Icons.Default.FolderOpen else Icons.Default.Folder, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.primary)
-                                    }
-                                    if (videoCount > 0) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomStart)
-                                                .padding(2.dp)
-                                                .size(15.dp)
-                                                .background(Color.Black.copy(alpha = 0.7f), CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                Icons.Default.PlayArrow,
-                                                contentDescription = "Video",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(10.dp)
-                                            )
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 12.dp,
+                        bottom = if (expandedCount > 0) 76.dp else 16.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pagedGroups.forEach { (uri, imgs) ->
+                        val isExp = expanded[uri] ?: false
+                        val anyFav = imgs.any { it.isFavorite }
+                        val isSelected = selectedFolderUris.contains(uri)
+
+                        val headerContent: @Composable () -> Unit = {
+                            val name = remember(uri) {
+                                val u = try { Uri.parse(uri) } catch (e: Exception) { null }
+                                if (u?.scheme == "file") java.io.File(u.path ?: "").name
+                                else Uri.decode(uri).split("/").lastOrNull() ?: "Folder"
+                            }
+                            Card(
+                                modifier = Modifier.combinedClickable(
+                                    onClick = {
+                                        if (selectedFolderUris.isNotEmpty()) viewModel.toggleGalleryFolderSelection(uri)
+                                        else expanded[uri] = !(expanded[uri] ?: false)
+                                    },
+                                    onLongClick = { viewModel.toggleGalleryFolderSelection(uri) }
+                                ),
+                                border = BorderStroke(1.dp, if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                                colors = CardDefaults.cardColors(containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
+                            ) {
+                                Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (selectedFolderUris.isNotEmpty()) Checkbox(isSelected, { viewModel.toggleGalleryFolderSelection(uri) })
+                                    val photoCount = remember(imgs) { imgs.count { !it.isVideo } }
+                                    val videoCount = remember(imgs) { imgs.count { it.isVideo } }
+
+                                    Box(modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                                        val firstImg = imgs.firstOrNull()
+                                        if (firstImg != null) {
+                                            AsyncImage(model = Uri.parse(firstImg.uriString), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                        } else {
+                                            Icon(if (isExp) Icons.Default.FolderOpen else Icons.Default.Folder, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                        if (videoCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(2.dp)
+                                                    .size(15.dp)
+                                                    .background(Color.Black.copy(alpha = 0.7f), CircleShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.PlayArrow,
+                                                    contentDescription = "Video",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(10.dp)
+                                                )
+                                            }
                                         }
                                     }
+                                    Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                                        Text(name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(formatMediaSummary(photoCount, videoCount), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    IconButton(onClick = { viewModel.toggleFavoriteFolder(uri) }) { Icon(if (anyFav) Icons.Default.Star else Icons.Default.StarOutline, null, tint = if (anyFav) Color(0xFFEAB308) else MaterialTheme.colorScheme.onSurfaceVariant) }
+                                    Icon(if (isExp) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
                                 }
-                                Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                                    Text(name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(formatMediaSummary(photoCount, videoCount), style = MaterialTheme.typography.labelSmall)
-                                }
-                                IconButton(onClick = { viewModel.toggleFavoriteFolder(uri) }) { Icon(if (anyFav) Icons.Default.Star else Icons.Default.StarOutline, null, tint = if (anyFav) Color(0xFFEAB308) else MaterialTheme.colorScheme.onSurfaceVariant) }
-                                Icon(if (isExp) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
                             }
                         }
-                    }
+
+                        if (isExp) {
+                            stickyHeader(key = uri) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(MaterialTheme.colorScheme.background)
+                                        .padding(bottom = 2.dp)
+                                ) {
+                                    headerContent()
+                                }
+                            }
+                        } else {
+                            item(key = uri) {
+                                headerContent()
+                            }
+                        }
                     if (isExp) {
                         val chunks = imgs.chunked(3)
                         items(chunks.size, key = { i -> "$uri-row-$i" }) { i ->
@@ -1432,8 +1460,9 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                         onClick = { 
                                             if (selectedUris.isNotEmpty()) viewModel.toggleGalleryUriSelection(img.uriString) 
                                             else {
-                                                selectedImgUri = img.uriString
-                                                activeFolderUri = uri
+                                                val exact = allFlattenedImgs.indexOfFirst { it.uriString == img.uriString && it.folderUriString == uri }
+                                                val targetIdx = if (exact != -1) exact else allFlattenedImgs.indexOfFirst { it.uriString == img.uriString }
+                                                if (targetIdx != -1) viewerOpenIndex = targetIdx
                                             }
                                         }, 
                                         onLongClick = { viewModel.toggleGalleryUriSelection(img.uriString) }
@@ -1479,6 +1508,38 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                     }
                 }
             }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+                visible = expandedCount > 0,
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+            ) {
+                Surface(
+                    onClick = { expanded.clear() },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Default.UnfoldLess, contentDescription = "Collapse all folders", modifier = Modifier.size(18.dp))
+                        Text(
+                            text = if (expandedCount > 1) "Collapse All ($expandedCount)" else "Collapse",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
         }
 
         if (totalPages > 1) {
@@ -1518,22 +1579,14 @@ fun GalleryScreen(viewModel: HomeViewModel) {
         }
     }
     
-    val activeImgs = remember(allGrouped, activeFolderUri) { 
-        allGrouped.find { it.first == activeFolderUri }?.second ?: emptyList()
-    }
-    val activeIndex = remember(activeImgs, selectedImgUri) {
-        activeImgs.indexOfFirst { it.uriString == selectedImgUri }
-    }
-    
-    if (selectedImgUri != null && activeIndex != -1) {
+    if (viewerOpenIndex != null && allFlattenedImgs.isNotEmpty()) {
         ImageDetailDialog(
-            images = activeImgs,
-            initialIndex = activeIndex,
-            onDismiss = { selectedImgUri = null },
+            images = allFlattenedImgs,
+            initialIndex = viewerOpenIndex!!.coerceIn(0, allFlattenedImgs.size - 1),
+            onDismiss = { viewerOpenIndex = null },
             onToggleFavorite = { viewModel.toggleFavorite(it) },
             onBlacklist = { img ->
                 viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
-                selectedImgUri = null
             },
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
@@ -1745,16 +1798,15 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
     }
     
     // --- DIALOGS ---
-    if (selectedFavIndex != -1) {
+    if (selectedFavIndex != -1 && favorites.isNotEmpty()) {
         val favImgs = favorites.map { WallpaperImg(it.uriString, it.folderUriString, it.displayName, true, focalX = it.focalX, focalY = it.focalY, isVideo = it.isVideo) }
         ImageDetailDialog(
             images = favImgs,
-            initialIndex = selectedFavIndex,
+            initialIndex = selectedFavIndex.coerceIn(0, favImgs.size - 1),
             onDismiss = { selectedFavIndex = -1 },
             onToggleFavorite = { viewModel.toggleFavorite(it) },
             onBlacklist = { img ->
                 viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
-                selectedFavIndex = -1
             },
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
@@ -1762,14 +1814,14 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
         )
     }
 
-    if (selectedBlIndex != -1) {
+    if (selectedBlIndex != -1 && blacklisted.isNotEmpty()) {
         val blImgs = blacklisted.map { WallpaperImg(it.uriString, it.folderUriString, it.displayName, false) }
         ImageDetailDialog(
             images = blImgs,
-            initialIndex = selectedBlIndex,
+            initialIndex = selectedBlIndex.coerceIn(0, blImgs.size - 1),
             onDismiss = { selectedBlIndex = -1 },
             onToggleFavorite = { viewModel.toggleFavorite(it) },
-            onBlacklist = { /* Already blacklisted */ },
+            onBlacklist = null,
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
             onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
@@ -3456,16 +3508,12 @@ private fun SettingsScreen(
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
                         onBlacklist = { img ->
                             viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
-                            viewModel.resetAndLoadHistory()
-                            previewIndex = null
                         },
                         isWebtoonMode = webtoonViewMode,
                         onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
                         onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) },
                         onRelease = { img ->
                             viewModel.removeFromHistory(img.uriString)
-                            viewModel.resetAndLoadHistory()
-                            previewIndex = null
                         },
                         onLoadMore = {
                             if (viewModel.hasMoreHistory()) {
@@ -3827,7 +3875,7 @@ fun ImageDetailDialog(
     initialIndex: Int,
     onDismiss: () -> Unit,
     onToggleFavorite: (WallpaperImg) -> Unit,
-    onBlacklist: (WallpaperImg) -> Unit,
+    onBlacklist: ((WallpaperImg) -> Unit)? = null,
     isWebtoonMode: Boolean = false,
     onToggleWebtoonMode: (() -> Unit)? = null,
     onDetectSmartCrop: (suspend (WallpaperImg) -> Pair<Float, Float>?)? = null,
@@ -3835,43 +3883,74 @@ fun ImageDetailDialog(
     onLoadMore: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val safeInitial = initialIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0))
-    val pagerState = rememberPagerState(initialPage = safeInitial) { images.size }
+    val dialogScope = rememberCoroutineScope()
+    val removedUris = remember { mutableStateMapOf<String, Boolean>() }
+    var fadingOutUri by remember { mutableStateOf<String?>(null) }
+    val visibleImages = remember(images, removedUris.keys.toSet()) {
+        images.filter { !removedUris.containsKey(it.uriString) }
+    }
+
+    val safeInitial = initialIndex.coerceIn(0, (visibleImages.size - 1).coerceAtLeast(0))
+    val pagerState = rememberPagerState(initialPage = safeInitial) { visibleImages.size }
     val webtoonListState = rememberLazyListState(initialFirstVisibleItemIndex = safeInitial)
 
-    val webtoonCurrentIndex by remember(images.size) {
+    val webtoonCurrentIndex by remember(visibleImages.size) {
         derivedStateOf {
             val info = webtoonListState.layoutInfo
             val visibleItems = info.visibleItemsInfo
             if (visibleItems.isEmpty()) {
-                webtoonListState.firstVisibleItemIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0))
+                webtoonListState.firstVisibleItemIndex.coerceIn(0, (visibleImages.size - 1).coerceAtLeast(0))
             } else {
                 val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
                 visibleItems.minByOrNull { item ->
                     kotlin.math.abs((item.offset + item.size / 2) - viewportCenter)
-                }?.index?.coerceIn(0, (images.size - 1).coerceAtLeast(0)) ?: 0
+                }?.index?.coerceIn(0, (visibleImages.size - 1).coerceAtLeast(0)) ?: 0
             }
         }
     }
 
     val currentIndex = if (isWebtoonMode) webtoonCurrentIndex else pagerState.currentPage
 
+    fun animateAndRemove(targetImg: WallpaperImg, action: (WallpaperImg) -> Unit) {
+        if (fadingOutUri != null) return
+        fadingOutUri = targetImg.uriString
+        dialogScope.launch {
+            delay(220)
+            val remaining = visibleImages.size - 1
+            if (remaining <= 0) {
+                removedUris[targetImg.uriString] = true
+                fadingOutUri = null
+                action(targetImg)
+                onDismiss()
+            } else {
+                if (currentIndex >= remaining) {
+                    val targetPos = (remaining - 1).coerceAtLeast(0)
+                    if (isWebtoonMode) webtoonListState.scrollToItem(targetPos)
+                    else pagerState.scrollToPage(targetPos)
+                }
+                removedUris[targetImg.uriString] = true
+                fadingOutUri = null
+                action(targetImg)
+            }
+        }
+    }
+
     // Keep position synced when toggling between Slide and Webtoon modes
     LaunchedEffect(isWebtoonMode) {
-        if (images.isNotEmpty()) {
+        if (visibleImages.isNotEmpty()) {
             if (isWebtoonMode) {
-                val target = pagerState.currentPage.coerceIn(0, images.size - 1)
+                val target = pagerState.currentPage.coerceIn(0, visibleImages.size - 1)
                 webtoonListState.scrollToItem(target)
             } else {
-                val target = webtoonCurrentIndex.coerceIn(0, images.size - 1)
+                val target = webtoonCurrentIndex.coerceIn(0, visibleImages.size - 1)
                 pagerState.scrollToPage(target)
             }
         }
     }
 
     // Trigger pagination when approaching end of list (e.g. Rotation History)
-    LaunchedEffect(currentIndex, images.size) {
-        if (images.isNotEmpty() && currentIndex >= images.size - 3) {
+    LaunchedEffect(currentIndex, visibleImages.size) {
+        if (visibleImages.isNotEmpty() && currentIndex >= visibleImages.size - 3) {
             onLoadMore?.invoke()
         }
     }
@@ -3910,7 +3989,7 @@ fun ImageDetailDialog(
     val detectedFocalCache = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
 
     // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
-    val activeImgForAi = images.getOrNull(currentIndex)
+    val activeImgForAi = visibleImages.getOrNull(currentIndex)
     LaunchedEffect(activeImgForAi?.uriString) {
         if (activeImgForAi != null && !activeImgForAi.isVideo) {
             val hasCoords = (activeImgForAi.focalX != null && activeImgForAi.focalY != null) ||
@@ -4034,54 +4113,75 @@ fun ImageDetailDialog(
                         verticalArrangement = Arrangement.spacedBy(0.dp),
                         userScrollEnabled = scale <= 1.05f
                     ) {
-                        itemsIndexed(images, key = { idx, item -> "${item.uriString}_$idx" }) { page, itemImg ->
-                            if (itemImg.isVideo) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(9f / 16f),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    VideoPlayerPreview(
-                                        uri = Uri.parse(itemImg.uriString),
-                                        modifier = Modifier.fillMaxSize(),
-                                        isPlaying = (page == currentIndex),
-                                        onPlayerReady = { player ->
-                                            if (player != null) {
-                                                activePlayers[page] = player
-                                            } else {
-                                                activePlayers.remove(page)
-                                            }
-                                        },
-                                        onTap = { isUiVisible = !isUiVisible }
+                        itemsIndexed(visibleImages, key = { _, item -> item.uriString }) { page, itemImg ->
+                            val isFadingOut = fadingOutUri == itemImg.uriString
+                            val itemFadeAlpha by animateFloatAsState(
+                                targetValue = if (isFadingOut) 0f else 1f,
+                                animationSpec = tween(durationMillis = 220),
+                                label = "blacklist_fade_webtoon"
+                            )
+                            val itemFadeScale by animateFloatAsState(
+                                targetValue = if (isFadingOut) 0.94f else 1f,
+                                animationSpec = tween(durationMillis = 220),
+                                label = "blacklist_scale_webtoon"
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer {
+                                        alpha = itemFadeAlpha
+                                        scaleX = itemFadeScale
+                                        scaleY = itemFadeScale
+                                    }
+                            ) {
+                                if (itemImg.isVideo) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(9f / 16f),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        VideoPlayerPreview(
+                                            uri = Uri.parse(itemImg.uriString),
+                                            modifier = Modifier.fillMaxSize(),
+                                            isPlaying = (page == currentIndex),
+                                            onPlayerReady = { player ->
+                                                if (player != null) {
+                                                    activePlayers[page] = player
+                                                } else {
+                                                    activePlayers.remove(page)
+                                                }
+                                            },
+                                            onTap = { isUiVisible = !isUiVisible }
+                                        )
+                                    }
+                                } else {
+                                    val resolvedItemFocal = detectedFocalCache[itemImg.uriString]
+                                        ?: if (itemImg.focalX != null && itemImg.focalY != null) (itemImg.focalX to itemImg.focalY) else null
+                                    val zoomScale = maxOf(1.1f, aiZoomSlack)
+                                    AsyncImage(
+                                        model = Uri.parse(itemImg.uriString),
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clipToBounds()
+                                            .graphicsLayer {
+                                                if (isSmartPreview && resolvedItemFocal != null) {
+                                                    val fx = resolvedItemFocal.first.coerceIn(0f, 1f)
+                                                    val fy = resolvedItemFocal.second.coerceIn(0f, 1f)
+                                                    val maxTx = size.width * (zoomScale - 1f) / 2f
+                                                    val maxTy = size.height * (zoomScale - 1f) / 2f
+                                                    val targetTx = ((0.5f - fx) * size.width * zoomScale).coerceIn(-maxTx, maxTx)
+                                                    val targetTy = ((0.5f - fy) * size.height * zoomScale).coerceIn(-maxTy, maxTy)
+                                                    scaleX = zoomScale
+                                                    scaleY = zoomScale
+                                                    translationX = targetTx
+                                                    translationY = targetTy
+                                                }
+                                            },
+                                        contentScale = ContentScale.FillWidth
                                     )
                                 }
-                            } else {
-                                val resolvedItemFocal = detectedFocalCache[itemImg.uriString]
-                                    ?: if (itemImg.focalX != null && itemImg.focalY != null) (itemImg.focalX to itemImg.focalY) else null
-                                val zoomScale = maxOf(1.1f, aiZoomSlack)
-                                AsyncImage(
-                                    model = Uri.parse(itemImg.uriString),
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clipToBounds()
-                                        .graphicsLayer {
-                                            if (isSmartPreview && resolvedItemFocal != null) {
-                                                val fx = resolvedItemFocal.first.coerceIn(0f, 1f)
-                                                val fy = resolvedItemFocal.second.coerceIn(0f, 1f)
-                                                val maxTx = size.width * (zoomScale - 1f) / 2f
-                                                val maxTy = size.height * (zoomScale - 1f) / 2f
-                                                val targetTx = ((0.5f - fx) * size.width * zoomScale).coerceIn(-maxTx, maxTx)
-                                                val targetTy = ((0.5f - fy) * size.height * zoomScale).coerceIn(-maxTy, maxTy)
-                                                scaleX = zoomScale
-                                                scaleY = zoomScale
-                                                translationX = targetTx
-                                                translationY = targetTy
-                                            }
-                                        },
-                                    contentScale = ContentScale.FillWidth
-                                )
                             }
                         }
                     }
@@ -4094,7 +4194,8 @@ fun ImageDetailDialog(
                         .clipToBounds(),
                     pageSpacing = 16.dp,
                     userScrollEnabled = scale <= 1.05f,
-                    beyondViewportPageCount = 1
+                    beyondViewportPageCount = 1,
+                    key = { p -> visibleImages.getOrNull(p)?.uriString ?: "p_$p" }
                 ) { page ->
                     // Reset zoom when page changes
                     LaunchedEffect(pagerState.currentPage) {
@@ -4102,11 +4203,28 @@ fun ImageDetailDialog(
                         offset = Offset.Zero
                     }
 
-                    val img = images.getOrNull(page) ?: return@HorizontalPager
+                    val img = visibleImages.getOrNull(page) ?: return@HorizontalPager
+                    val isPageFadingOut = fadingOutUri == img.uriString
+                    val pageFadeAlpha by animateFloatAsState(
+                        targetValue = if (isPageFadingOut) 0f else 1f,
+                        animationSpec = tween(durationMillis = 220),
+                        label = "blacklist_fade_slide"
+                    )
+                    val pageFadeScale by animateFloatAsState(
+                        targetValue = if (isPageFadingOut) 0.94f else 1f,
+                        animationSpec = tween(durationMillis = 220),
+                        label = "blacklist_scale_slide"
+                    )
 
                     if (img.isVideo) {
                         Box(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = pageFadeAlpha
+                                    scaleX = pageFadeScale
+                                    scaleY = pageFadeScale
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             VideoPlayerPreview(
@@ -4130,10 +4248,11 @@ fun ImageDetailDialog(
                                 .clipToBounds()
                                 .graphicsLayer {
                                     val isCurrentPage = page == pagerState.currentPage
-                                    scaleX = if (isCurrentPage) animatedScale else 1f
-                                    scaleY = if (isCurrentPage) animatedScale else 1f
+                                    scaleX = (if (isCurrentPage) animatedScale else 1f) * pageFadeScale
+                                    scaleY = (if (isCurrentPage) animatedScale else 1f) * pageFadeScale
                                     translationX = if (isCurrentPage) animatedOffsetX else 0f
                                     translationY = if (isCurrentPage) animatedOffsetY else 0f
+                                    alpha = pageFadeAlpha
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -4193,7 +4312,7 @@ fun ImageDetailDialog(
                 }
             }
 
-            val img = images.getOrNull(currentIndex)
+            val img = visibleImages.getOrNull(currentIndex)
             
             if (img != null) {
                 // Navigation Overlays (Arrows) - Only in Slide mode when not zoomed and UI is visible
@@ -4222,7 +4341,7 @@ fun ImageDetailDialog(
                                     )
                                 }
                             }
-                            if (currentIndex < images.size - 1) {
+                            if (currentIndex < visibleImages.size - 1) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxHeight()
@@ -4267,7 +4386,7 @@ fun ImageDetailDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${currentIndex + 1} / ${images.size}",
+                                text = "${currentIndex + 1} / ${visibleImages.size}",
                                 color = Color.White,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -4506,21 +4625,43 @@ fun ImageDetailDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = img.displayName,
-                                color = Color.White,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    shadow = androidx.compose.ui.graphics.Shadow(
-                                        color = Color.Black.copy(alpha = 0.9f),
-                                        offset = Offset(1.5f, 1.5f),
-                                        blurRadius = 4f
-                                    )
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(end = 12.dp)
-                            )
+                            val activeFolderLabel = remember(img.folderUriString) {
+                                val u = try { Uri.parse(img.folderUriString) } catch (_: Exception) { null }
+                                val raw = if (u?.scheme == "file") java.io.File(u.path ?: "").name
+                                else Uri.decode(img.folderUriString).split("/").lastOrNull()
+                                raw?.takeIf { it.isNotBlank() } ?: "Folder"
+                            }
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = activeFolderLabel,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    style = androidx.compose.ui.text.TextStyle(
+                                        shadow = androidx.compose.ui.graphics.Shadow(
+                                            color = Color.Black.copy(alpha = 0.9f),
+                                            offset = Offset(1f, 1f),
+                                            blurRadius = 3f
+                                        )
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = img.displayName,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        shadow = androidx.compose.ui.graphics.Shadow(
+                                            color = Color.Black.copy(alpha = 0.9f),
+                                            offset = Offset(1.5f, 1.5f),
+                                            blurRadius = 4f
+                                        )
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
 
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4581,24 +4722,26 @@ fun ImageDetailDialog(
                                     )
                                 }
 
-                                IconButton(
-                                    onClick = { onBlacklist(img) },
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .background(Color.Black.copy(alpha = 0.6f), CircleShape)
-                                        .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f), CircleShape)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Block,
-                                        contentDescription = "Blacklist",
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                if (onBlacklist != null) {
+                                    IconButton(
+                                        onClick = { animateAndRemove(img, onBlacklist) },
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                                            .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f), CircleShape)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Block,
+                                            contentDescription = "Blacklist",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
 
                                 if (onRelease != null) {
                                     IconButton(
-                                        onClick = { onRelease(img) },
+                                        onClick = { animateAndRemove(img, onRelease) },
                                         modifier = Modifier
                                             .size(42.dp)
                                             .background(Color.Black.copy(alpha = 0.6f), CircleShape)
@@ -4619,7 +4762,7 @@ fun ImageDetailDialog(
 
                 // File Location Details Dialog Overlay
                 if (showLocationDialog) {
-                    val currentImg = images.getOrNull(currentIndex)
+                    val currentImg = visibleImages.getOrNull(currentIndex)
                     if (currentImg != null) {
                         val folderRaw = currentImg.folderUriString.ifEmpty { currentImg.uriString }
                         val parsedFolder = Uri.parse(folderRaw)

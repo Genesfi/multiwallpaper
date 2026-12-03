@@ -836,6 +836,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeFromHistory(uri: String) {
+        _historyList.value = _historyList.value.filter { it != uri }
         viewModelScope.launch(Dispatchers.IO) {
             val targetName = _settingsTarget.value.name
             historyDao.deleteHistoryByUri(uri, targetName)
@@ -843,6 +844,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeMultipleFromHistory(uris: List<String>) {
+        val uriSet = uris.toSet()
+        _historyList.value = _historyList.value.filter { !uriSet.contains(it) }
         viewModelScope.launch(Dispatchers.IO) {
             val targetName = _settingsTarget.value.name
             historyDao.deleteMultipleHistoryByUri(uris, targetName)
@@ -1079,11 +1082,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun blacklistCurrentUri(uri: String, folderUri: String, displayName: String) {
+        _historyList.value = _historyList.value.filter { it != uri }
         viewModelScope.launch(Dispatchers.IO) {
             val targetName = _settingsTarget.value.name
             blacklistedDao.insertBlacklist(BlacklistedImageEntity(uri, folderUri, displayName))
             favoriteDao.deleteFavoriteByUriSync(uri, targetName)
             scannedImageDao.deleteImageByUriSync(uri, targetName)
+            historyDao.deleteHistoryByUri(uri, targetName)
         }
     }
 
