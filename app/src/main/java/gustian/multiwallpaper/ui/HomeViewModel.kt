@@ -5,12 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.util.Log
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import gustian.multiwallpaper.SmartCropEngine
 import gustian.multiwallpaper.data.*
 import gustian.multiwallpaper.MediaModeWidget
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +23,7 @@ import kotlinx.coroutines.yield
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileNotFoundException
 
 enum class SettingTarget { HOME, LOCK }
 
@@ -137,6 +140,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _galleryMediaFilter = MutableStateFlow("ALL") // "ALL", "PHOTO", "VIDEO"
     val galleryMediaFilter = _galleryMediaFilter.asStateFlow()
+
+    private val _webtoonViewMode = MutableStateFlow(false)
+    val webtoonViewMode = _webtoonViewMode.asStateFlow()
 
     private val _selectedGalleryFolderUris = MutableStateFlow<Set<String>>(emptySet())
     val selectedGalleryFolderUris = _selectedGalleryFolderUris.asStateFlow()
@@ -378,6 +384,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _gallerySortType.value = prefs.getString("gallery_sort_type", "NAME") ?: "NAME"
         _gallerySortOrder.value = prefs.getString("gallery_sort_order", "DESC") ?: "DESC"
         _galleryMediaFilter.value = prefs.getString("gallery_media_filter", "ALL") ?: "ALL"
+        _webtoonViewMode.value = prefs.getBoolean("gallery_webtoon_mode", false)
         _blurRadius.value = prefs.getFloat("blur_radius", 0f)
         _dimIntensity.value = prefs.getFloat("dim_intensity", 0f)
         _blurEnabled.value = prefs.getBoolean("blur_enabled", false)
@@ -496,31 +503,48 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var scanJob: Job? = null
+    private val _isUiVisible = MutableStateFlow(true)
+
+    fun setUiVisible(visible: Boolean) {
+        _isUiVisible.value = visible
+    }
 
     init {
         loadSettings()
         viewModelScope.launch {
-            settingsTarget.flatMapLatest { target ->
-                scannedImageDao.getAllImages(target.name)
-            }.collect { entities ->
-                val targetName = _settingsTarget.value.name
-                val favUris = withContext(Dispatchers.IO) {
-                    favoriteDao.getAllFavoritesSync(targetName).map { it.uriString }.toSet()
+            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+            _isUiVisible.flatMapLatest { uiVisible ->
+                if (!uiVisible) {
+                    flowOf(null)
+                } else {
+                    settingsTarget.flatMapLatest { target ->
+                        scannedImageDao.getAllImages(target.name)
+                    }
                 }
-                val images = entities.map { 
-                    WallpaperImg(
-                        it.uriString, 
-                        it.folderUriString, 
-                        it.displayName, 
-                        favUris.contains(it.uriString), 
-                        it.dateModified,
-                        it.focalX,
-                        it.focalY,
-                        it.isVideo
-                    )
+            }.conflate().collect { entities ->
+                if (entities == null) return@collect
+                val targetName = _settingsTarget.value.name
+                val images = withContext(Dispatchers.Default) {
+                    val favUris = withContext(Dispatchers.IO) {
+                        favoriteDao.getAllFavoritesSync(targetName).map { it.uriString }.toSet()
+                    }
+                    entities.map {
+                        WallpaperImg(
+                            it.uriString,
+                            it.folderUriString,
+                            it.displayName,
+                            favUris.contains(it.uriString),
+                            it.dateModified,
+                            it.focalX,
+                            it.focalY,
+                            it.isVideo
+                        )
+                    }
                 }
                 _scannedImages.value = images
-                currentPrefs?.edit()?.putInt("total_scanned_count", images.size)?.apply()
+                if (currentPrefs?.getInt("total_scanned_count", -1) != images.size) {
+                    currentPrefs?.edit()?.putInt("total_scanned_count", images.size)?.apply()
+                }
                 
                 if (_autoLimitEnabled.value) {
                     _historyLimit.value = images.size.coerceAtLeast(150)
@@ -528,12 +552,25 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val knownFolderUrisByTarget = mutableMapOf<String, Set<String>>()
         viewModelScope.launch {
             @OptIn(FlowPreview::class)
             settingsTarget.flatMapLatest { target ->
-                folderDao.getAllFolders(target.name)
-            }.debounce(3000).collect {
-                scanFolders()
+                folderDao.getAllFolders(target.name).map { target.name to it }
+            }.debounce(1500).collect { (targetName, folderList) ->
+                val currentSet = folderList.map { it.uriString }.toSet()
+                val prevSet = knownFolderUrisByTarget[targetName]
+                knownFolderUrisByTarget[targetName] = currentSet
+                val hasScannedRows = withContext(Dispatchers.IO) {
+                    scannedImageDao.getImageCount(targetName, "BOTH") > 0
+                }
+                if (prevSet == null && hasScannedRows) {
+                    // Initial app launch with existing DB cache: skip redundant 70k-file rescan
+                    return@collect
+                }
+                if (prevSet != currentSet || !hasScannedRows) {
+                    scanFolders()
+                }
             }
         }
     }
@@ -649,12 +686,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
             images.forEach { img ->
                 if (!img.isFavorite) {
+                    val cachedFocal = if (img.focalX == null || img.focalY == null) {
+                        scannedImageDao.getFocalPoint(img.uriString, targetName)
+                    } else null
                     favoriteDao.insertFavorite(
                         FavoriteImageEntity(
                             uriString = img.uriString,
                             folderUriString = img.folderUriString,
                             displayName = img.displayName,
-                            target = targetName
+                            target = targetName,
+                            focalX = img.focalX ?: cachedFocal?.focalX,
+                            focalY = img.focalY ?: cachedFocal?.focalY,
+                            isVideo = img.isVideo
                         )
                     )
                 }
@@ -681,12 +724,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 folderImages.forEach { favoriteDao.deleteFavoriteByUri(it.uriString, targetName) }
             } else {
                 folderImages.forEach { img ->
+                    val cachedFocal = if (img.focalX == null || img.focalY == null) {
+                        scannedImageDao.getFocalPoint(img.uriString, targetName)
+                    } else null
                     favoriteDao.insertFavorite(
                         FavoriteImageEntity(
                             uriString = img.uriString,
                             folderUriString = img.folderUriString,
                             displayName = img.displayName,
                             target = targetName,
+                            focalX = img.focalX ?: cachedFocal?.focalX,
+                            focalY = img.focalY ?: cachedFocal?.focalY,
                             isVideo = img.isVideo
                         )
                     )
@@ -1187,6 +1235,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _galleryMediaFilter.value = filter
     }
 
+    fun setWebtoonViewMode(enabled: Boolean) {
+        currentPrefs?.edit()?.putBoolean("gallery_webtoon_mode", enabled)?.apply()
+        _webtoonViewMode.value = enabled
+    }
+
+    fun detectSmartCropForImage(uriString: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetName = _settingsTarget.value.name
+            SmartCropEngine.detectFocalPointFromUri(uriString, targetName, getApplication(), viewModelScope)
+        }
+    }
+
     fun setGallerySearchQuery(query: String) {
         _gallerySearchQuery.value = query
     }
@@ -1236,7 +1296,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     _activePresetName.value = preset.name
                     folderDao.deleteAllFolders(targetName)
                     favoriteDao.deleteAllFavorites(targetName)
-                    blacklistedDao.deleteAllBlacklisted() // Option 1: Clear current blacklist when loading preset
+                    // Preserve existing global blacklist and merge preset blacklist entries below
 
                     val folderEntities = preset.folderUris.map { uri ->
                         val name = try {
@@ -1265,14 +1325,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         Log.e("HomeViewModel", "Error loading favorites from preset", e)
                     }
 
-                    // Restore Blacklist
+                    // Merge Blacklist from preset (preserving existing global blacklist entries)
                     try {
                         preset.blacklistData?.let { blJson ->
                             val blType = com.squareup.moshi.Types.newParameterizedType(List::class.java, BlacklistedImageEntity::class.java)
                             val blAdapter = moshi.adapter<List<BlacklistedImageEntity>>(blType)
                             val bls = blAdapter.fromJson(blJson)
-                            if (bls != null) {
-                                bls.forEach { blacklistedDao.insertBlacklist(it) }
+                            if (!bls.isNullOrEmpty()) {
+                                blacklistedDao.insertBlacklistAll(bls)
                             }
                         }
                     } catch (e: Exception) {
@@ -1297,73 +1357,134 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private enum class FileCheckResult { EXISTS, NOT_FOUND, ACCESS_DENIED }
+
     private suspend fun scanFoldersSync() {
         val targetName = _settingsTarget.value.name
         val foldersList = folderDao.getAllFoldersSync(targetName)
         val tempImages = mutableListOf<WallpaperImg>()
-        
+
+        // Preserve existing focal points so rescanning never wipes AI Face coordinates
+        val existingScanned = scannedImageDao.getAllImagesSync(targetName)
+        val existingFocalMap = mutableMapOf<String, Pair<Float, Float>>()
+        existingScanned.forEach { entity ->
+            if (entity.focalX != null && entity.focalY != null) {
+                existingFocalMap[entity.uriString] = entity.focalX to entity.focalY
+            }
+        }
+
         // Deep-Sync: Get all current entries to verify disk existence
         val favoriteEntities = favoriteDao.getAllFavoritesSync(targetName)
+        favoriteEntities.forEach { fav ->
+            if (fav.focalX != null && fav.focalY != null && !existingFocalMap.containsKey(fav.uriString)) {
+                existingFocalMap[fav.uriString] = fav.focalX to fav.focalY
+            }
+        }
+
         val blacklistedEntities = blacklistedDao.getAllBlacklistedSync()
-        val contentResolver = getApplication<Application>().contentResolver
 
         val favoriteUris = mutableSetOf<String>()
-        val blacklistedUris = mutableSetOf<String>()
+        // NEVER auto-purge blacklist during folder scans (SAF permissions may be revoked on debug reinstall/restore)
+        val blacklistedUris = blacklistedEntities.map { it.uriString }.toSet()
 
-        // 1. Verify Favorites existence on disk
+        // 1. Verify Favorites existence on disk (only delete if truly deleted, NOT on permission/SAF errors)
         favoriteEntities.forEach { fav ->
-            if (verifyFileExists(Uri.parse(fav.uriString))) {
-                favoriteUris.add(fav.uriString)
-            } else {
-                favoriteDao.deleteFavoriteByUriSync(fav.uriString, targetName)
-                Log.d("HomeViewModel", "Deep-Sync: Removed orphaned favorite: ${fav.displayName}")
+            when (verifyFileExistsDetailed(Uri.parse(fav.uriString))) {
+                FileCheckResult.EXISTS, FileCheckResult.ACCESS_DENIED -> {
+                    favoriteUris.add(fav.uriString)
+                }
+                FileCheckResult.NOT_FOUND -> {
+                    favoriteDao.deleteFavoriteByUriSync(fav.uriString, targetName)
+                    Log.d("HomeViewModel", "Deep-Sync: Removed deleted favorite: ${fav.displayName}")
+                }
             }
         }
 
-        // 2. Verify Blacklist existence on disk
-        blacklistedEntities.forEach { bl ->
-            if (verifyFileExists(Uri.parse(bl.uriString))) {
-                blacklistedUris.add(bl.uriString)
-            } else {
-                blacklistedDao.deleteBlacklistByUri(bl.uriString)
-                Log.d("HomeViewModel", "Deep-Sync: Removed orphaned blacklist entry: ${bl.displayName}")
-            }
-        }
-
+        var hadFolderAccessError = false
         for (folder in foldersList) {
             yield()
             try {
                 val uri = Uri.parse(folder.uriString)
                 if (uri.scheme == "file") {
                     val root = java.io.File(uri.path ?: "")
-                    if (root.exists() && root.isDirectory) scanRecursive(root, folder.uriString, tempImages, favoriteUris, blacklistedUris)
+                    if (root.exists() && root.isDirectory) {
+                        val children = root.listFiles()
+                        if (children == null) {
+                            hadFolderAccessError = true
+                        } else {
+                            scanRecursive(root, folder.uriString, tempImages, favoriteUris, blacklistedUris)
+                        }
+                    } else if (!hasFileStorageAccess()) {
+                        hadFolderAccessError = true
+                    }
                 } else {
-                    scanSafRecursive(uri, folder.uriString, tempImages, favoriteUris, blacklistedUris)
+                    val ok = scanSafRecursive(uri, folder.uriString, tempImages, favoriteUris, blacklistedUris)
+                    if (!ok) hadFolderAccessError = true
                 }
             } catch (e: Exception) {
+                hadFolderAccessError = true
                 Log.e("HomeViewModel", "Scan error", e)
             }
         }
 
         yield()
-        // Sync with Database Cache
+        // If folders failed to scan due to missing SAF/storage permissions after reinstall/restore,
+        // keep the existing cached scanned_images instead of wiping them to empty.
+        if (tempImages.isEmpty() && foldersList.isNotEmpty() && hadFolderAccessError && existingScanned.isNotEmpty()) {
+            Log.w("HomeViewModel", "Skipping scanned_images overwrite due to storage/SAF permission error")
+            return
+        }
+
+        // Sync with Database Cache while preserving focalX & focalY
         scannedImageDao.deleteAllImages(targetName)
-        scannedImageDao.insertImages(tempImages.map { 
-            ScannedImageEntity(it.uriString, it.folderUriString, it.displayName, targetName, dateModified = it.date, isVideo = it.isVideo)
+        scannedImageDao.insertImages(tempImages.map {
+            val savedFocal = existingFocalMap[it.uriString]
+            ScannedImageEntity(
+                uriString = it.uriString,
+                folderUriString = it.folderUriString,
+                displayName = it.displayName,
+                target = targetName,
+                dateModified = it.date,
+                focalX = savedFocal?.first ?: it.focalX,
+                focalY = savedFocal?.second ?: it.focalY,
+                isVideo = it.isVideo
+            )
         })
     }
 
-    private fun verifyFileExists(uri: Uri): Boolean {
+    private fun hasFileStorageAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    private fun verifyFileExistsDetailed(uri: Uri): FileCheckResult {
         return try {
             if (uri.scheme == "file") {
-                java.io.File(uri.path ?: "").exists()
+                if (!hasFileStorageAccess()) return FileCheckResult.ACCESS_DENIED
+                val f = java.io.File(uri.path ?: "")
+                when {
+                    f.exists() -> FileCheckResult.EXISTS
+                    f.parentFile?.exists() == true && f.parentFile?.canRead() == true -> FileCheckResult.NOT_FOUND
+                    else -> FileCheckResult.ACCESS_DENIED
+                }
             } else {
                 val pfd = getApplication<Application>().contentResolver.openFileDescriptor(uri, "r")
-                pfd?.close()
-                pfd != null
+                if (pfd != null) {
+                    pfd.close()
+                    FileCheckResult.EXISTS
+                } else {
+                    FileCheckResult.ACCESS_DENIED
+                }
             }
-        } catch (e: Exception) {
-            false
+        } catch (_: FileNotFoundException) {
+            FileCheckResult.NOT_FOUND
+        } catch (_: SecurityException) {
+            FileCheckResult.ACCESS_DENIED
+        } catch (_: Exception) {
+            FileCheckResult.ACCESS_DENIED
         }
     }
 
@@ -1495,11 +1616,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         }
 
                         (globalMap["blacklisted"] as? List<*>)?.let { list ->
-                            blacklistedDao.deleteAllBlacklisted()
                             val adapter = moshi.adapter(BlacklistedImageEntity::class.java)
-                            list.forEach { item ->
-                                val b = adapter.fromJson(moshi.adapter(Any::class.java).toJson(item))
-                                if (b != null) blacklistedDao.insertBlacklist(b)
+                            val restored = list.mapNotNull { item ->
+                                adapter.fromJson(moshi.adapter(Any::class.java).toJson(item))
+                            }
+                            if (restored.isNotEmpty()) {
+                                blacklistedDao.insertBlacklistAll(restored)
                             }
                         }
                     }
@@ -1780,7 +1902,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             if (exists) {
                 favoriteDao.deleteFavoriteByUri(img.uriString, targetName)
             } else {
-                favoriteDao.insertFavorite(FavoriteImageEntity(img.uriString, img.folderUriString, img.displayName, targetName, isVideo = img.isVideo))
+                val cachedFocal = if (img.focalX == null || img.focalY == null) {
+                    scannedImageDao.getFocalPoint(img.uriString, targetName)
+                } else null
+                favoriteDao.insertFavorite(
+                    FavoriteImageEntity(
+                        uriString = img.uriString,
+                        folderUriString = img.folderUriString,
+                        displayName = img.displayName,
+                        target = targetName,
+                        focalX = img.focalX ?: cachedFocal?.focalX,
+                        focalY = img.focalY ?: cachedFocal?.focalY,
+                        isVideo = img.isVideo
+                    )
+                )
             }
             val currentList = _scannedImages.value.toMutableList()
             val index = currentList.indexOfFirst { it.uriString == img.uriString }
@@ -1821,9 +1956,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun scanSafRecursive(treeUri: Uri, rootUriStr: String, list: MutableList<WallpaperImg>, favoriteUris: Set<String>, blacklistedUris: Set<String>) {
+    private fun scanSafRecursive(treeUri: Uri, rootUriStr: String, list: MutableList<WallpaperImg>, favoriteUris: Set<String>, blacklistedUris: Set<String>): Boolean {
         val folderQueue = java.util.ArrayDeque<Uri>()
         folderQueue.add(treeUri)
+        var rootSucceeded = false
         while (folderQueue.isNotEmpty()) {
             val currentUri = folderQueue.poll() ?: continue
             try {
@@ -1844,6 +1980,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     null
                 )
                 cursor?.use { c ->
+                    if (currentUri == treeUri) rootSucceeded = true
                     while (c.moveToNext()) {
                         val docId = c.getString(0)
                         val name = c.getString(1) ?: "Media"
@@ -1866,8 +2003,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-            } catch (e: Exception) {}
+            } catch (e: SecurityException) {
+                if (currentUri == treeUri) return false
+            } catch (e: Exception) {
+                if (currentUri == treeUri) return false
+            }
         }
+        return rootSucceeded
     }
 }
 

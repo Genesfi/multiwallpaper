@@ -31,7 +31,17 @@ val MIGRATION_20_21 = object : Migration(20, 21) {
     }
 }
 
-@Database(entities = [FolderEntity::class, FavoriteImageEntity::class, PresetEntity::class, ScannedImageEntity::class, BlacklistedImageEntity::class, RotationHistoryEntity::class, ScheduleEntity::class, CustomPaletteEntity::class], version = 21, exportSchema = false)
+val MIGRATION_21_22 = object : Migration(21, 22) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_folders_target ON folders (target)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_favorites_target_folderUriString ON favorites (target, folderUriString)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_favorites_target_uriString ON favorites (target, uriString)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_scanned_images_target_folderUriString ON scanned_images (target, folderUriString)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_scanned_images_target_uriString ON scanned_images (target, uriString)")
+    }
+}
+
+@Database(entities = [FolderEntity::class, FavoriteImageEntity::class, PresetEntity::class, ScannedImageEntity::class, BlacklistedImageEntity::class, RotationHistoryEntity::class, ScheduleEntity::class, CustomPaletteEntity::class], version = 22, exportSchema = false)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun folderDao(): FolderDao
@@ -54,7 +64,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "multi_wallpaper_database"
                 )
-                .addMigrations(MIGRATION_20_21)
+                .addMigrations(MIGRATION_20_21, MIGRATION_21_22)
                 .fallbackToDestructiveMigration()
                 .build()
                 INSTANCE = instance

@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -151,6 +152,19 @@ enum class NavigationTab { FOLDERS, GALLERY, FAVORITES, SETTINGS }
 @Composable
 fun MainLayout() {
     val viewModel: HomeViewModel = viewModel()
+    val activity = LocalContext.current as? ComponentActivity
+    DisposableEffect(activity) {
+        val lifecycle = activity?.lifecycle
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) {
+                viewModel.setUiVisible(true)
+            } else if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                viewModel.setUiVisible(false)
+            }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose { lifecycle?.removeObserver(observer) }
+    }
     var currentTab by remember { mutableStateOf(NavigationTab.FOLDERS) }
     var showMultiSelectDialog by remember { mutableStateOf(false) }
     val selectedFolderIds by viewModel.selectedFolderIds.collectAsState()
@@ -164,13 +178,119 @@ fun MainLayout() {
     val latestVersionInfo by viewModel.latestVersionInfo.collectAsState()
     val updateMessage by viewModel.updateMessage.collectAsState()
     val settingsTarget by viewModel.settingsTarget.collectAsState()
+    var selectedSettingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
+    var settingsSearchActive by remember { mutableStateOf(false) }
+    var settingsSearchQuery by remember { mutableStateOf("") }
+    var showRotationHistoryDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
+
+    BackHandler(enabled = currentTab == NavigationTab.SETTINGS && (settingsSearchActive || selectedSettingsCategory != null)) {
+        if (settingsSearchActive) {
+            settingsSearchActive = false
+            settingsSearchQuery = ""
+        } else {
+            selectedSettingsCategory = null
+        }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         topBar = {
+            if (currentTab == NavigationTab.SETTINGS && settingsSearchActive) {
+                TopAppBar(
+                    title = {
+                        TextField(
+                            value = settingsSearchQuery,
+                            onValueChange = { settingsSearchQuery = it },
+                            placeholder = { Text("Search settings...", fontSize = 16.sp) },
+                            singleLine = true,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = {
+                            settingsSearchActive = false
+                            settingsSearchQuery = ""
+                        }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search")
+                        }
+                    },
+                    actions = {
+                        if (settingsSearchQuery.isNotEmpty()) {
+                            IconButton(onClick = { settingsSearchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear search")
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+                )
+            } else if (currentTab == NavigationTab.SETTINGS && selectedSettingsCategory != null) {
+                val activeCat = selectedSettingsCategory!!
+                TopAppBar(
+                    title = {
+                        Text(
+                            activeCat.title,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 20.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = { selectedSettingsCategory = null }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Settings")
+                        }
+                    },
+                    actions = {
+                        val isHome = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME
+                        Surface(
+                            onClick = {
+                                viewModel.setSettingsTarget(
+                                    if (isHome) gustian.multiwallpaper.ui.SettingTarget.LOCK
+                                    else gustian.multiwallpaper.ui.SettingTarget.HOME
+                                )
+                            },
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.padding(end = 12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    if (isHome) Icons.Default.Home else Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (isHome) "HOME" else "LOCK",
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+                )
+            } else {
             CenterAlignedTopAppBar(
-                title = { Text("Multi Wallpaper", fontWeight = FontWeight.SemiBold, fontSize = 20.sp) },
+                title = {
+                    Text(
+                        if (currentTab == NavigationTab.SETTINGS) "Settings" else "Multi Wallpaper",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 20.sp
+                    )
+                },
                 navigationIcon = {
                     if (currentTab == NavigationTab.FOLDERS && selectedFolderIds.isNotEmpty()) {
                         IconButton(onClick = { viewModel.clearFolderIdSelection() }) { Icon(Icons.Default.Close, null) }
@@ -285,6 +405,17 @@ fun MainLayout() {
                                 }
                             }
                         }
+                    } else if (currentTab == NavigationTab.SETTINGS) {
+                        IconButton(onClick = { showRotationHistoryDialog = true }) {
+                            Icon(Icons.Default.History, contentDescription = "Rotation History", tint = MaterialTheme.colorScheme.onSurface)
+                        }
+                        IconButton(onClick = { settingsSearchActive = true }) {
+                            Icon(Icons.Default.Search, contentDescription = "Search settings", tint = MaterialTheme.colorScheme.onSurface)
+                        }
+                        IconButton(onClick = {
+                            viewModel.scanFolders()
+                            viewModel.triggerReload()
+                        }) { Icon(Icons.Default.Refresh, null, tint = MaterialTheme.colorScheme.primary) }
                     } else {
                         IconButton(onClick = { 
                             viewModel.scanFolders()
@@ -294,6 +425,7 @@ fun MainLayout() {
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
+            }
         },
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
@@ -330,7 +462,14 @@ fun MainLayout() {
                     NavigationTab.FOLDERS -> FolderScreen(viewModel)
                     NavigationTab.GALLERY -> GalleryScreen(viewModel)
                     NavigationTab.FAVORITES -> FavoritesScreen(viewModel)
-                    NavigationTab.SETTINGS -> SettingsScreen(viewModel)
+                    NavigationTab.SETTINGS -> SettingsScreen(
+                        viewModel = viewModel,
+                        selectedCategory = selectedSettingsCategory,
+                        onSelectCategory = { selectedSettingsCategory = it },
+                        searchQuery = settingsSearchQuery,
+                        showCooldownDialog = showRotationHistoryDialog,
+                        onShowCooldownDialogChange = { showRotationHistoryDialog = it }
+                    )
                 }
             }
             if (showMultiSelectDialog) MultiFolderSelectDialog(viewModel, { showMultiSelectDialog = false })
@@ -1127,6 +1266,7 @@ fun GalleryScreen(viewModel: HomeViewModel) {
     val selectedUris by viewModel.selectedGalleryUris.collectAsState()
     val selectedFolderUris by viewModel.selectedGalleryFolderUris.collectAsState()
     val searchQuery by viewModel.gallerySearchQuery.collectAsState()
+    val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
 
     var selectedImgUri by remember { mutableStateOf<String?>(null) }
     var activeFolderUri by remember { mutableStateOf<String?>(null) }
@@ -1282,6 +1422,21 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                             }
                                         }
                                         if (img.isFavorite) Icon(Icons.Default.Star, null, tint = Color.Yellow, modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp))
+                                        if (!img.isVideo && img.focalX != null && img.focalY != null) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                                shape = RoundedCornerShape(4.dp),
+                                                modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                                            ) {
+                                                Text(
+                                                    "AI",
+                                                    color = Color.White,
+                                                    fontSize = 8.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
                                         if (sel) Icon(Icons.Default.CheckCircle, null, tint = Color.White, modifier = Modifier.align(Alignment.Center).size(32.dp))
                                     }
                                 }
@@ -1346,7 +1501,10 @@ fun GalleryScreen(viewModel: HomeViewModel) {
             onBlacklist = { img ->
                 viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
                 selectedImgUri = null
-            }
+            },
+            isWebtoonMode = webtoonViewMode,
+            onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
+            onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
         )
     }
 
@@ -1412,6 +1570,7 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
     val settingsTarget by viewModel.settingsTarget.collectAsState()
     val favorites by viewModel.favorites.collectAsState(initial = emptyList())
     val blacklisted by viewModel.blacklisted.collectAsState(initial = emptyList())
+    val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
     var selectedFavIndex by remember { mutableIntStateOf(-1) }
     var selectedBlIndex by remember { mutableIntStateOf(-1) }
     
@@ -1497,10 +1656,25 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
                                     }
                                 }
                                 IconButton(
-                                    onClick = { viewModel.toggleFavorite(WallpaperImg(f.uriString, f.folderUriString, f.displayName, true, isVideo = f.isVideo)) },
+                                    onClick = { viewModel.toggleFavorite(WallpaperImg(f.uriString, f.folderUriString, f.displayName, true, focalX = f.focalX, focalY = f.focalY, isVideo = f.isVideo)) },
                                     modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), RoundedCornerShape(8.dp)).size(32.dp)
                                 ) { 
                                     Icon(Icons.Default.Star, null, tint = Color(0xFFEAB308), modifier = Modifier.size(18.dp)) 
+                                }
+                                if (!f.isVideo && f.focalX != null && f.focalY != null) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                        shape = RoundedCornerShape(4.dp),
+                                        modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                                    ) {
+                                        Text(
+                                            "AI",
+                                            color = Color.White,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1539,7 +1713,7 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
     
     // --- DIALOGS ---
     if (selectedFavIndex != -1) {
-        val favImgs = favorites.map { WallpaperImg(it.uriString, it.folderUriString, it.displayName, true, isVideo = it.isVideo) }
+        val favImgs = favorites.map { WallpaperImg(it.uriString, it.folderUriString, it.displayName, true, focalX = it.focalX, focalY = it.focalY, isVideo = it.isVideo) }
         ImageDetailDialog(
             images = favImgs,
             initialIndex = selectedFavIndex,
@@ -1548,7 +1722,10 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             onBlacklist = { img ->
                 viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
                 selectedFavIndex = -1
-            }
+            },
+            isWebtoonMode = webtoonViewMode,
+            onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
+            onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
         )
     }
 
@@ -1559,14 +1736,66 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             initialIndex = selectedBlIndex,
             onDismiss = { selectedBlIndex = -1 },
             onToggleFavorite = { viewModel.toggleFavorite(it) },
-            onBlacklist = { /* Already blacklisted */ }
+            onBlacklist = { /* Already blacklisted */ },
+            isWebtoonMode = webtoonViewMode,
+            onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
+            onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
         )
     }
 }
 
+private enum class SettingsCategory(
+    val title: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val keywords: String
+) {
+    GENERAL(
+        "General & Gestures",
+        Icons.Default.Tune,
+        "enable multiwallpaper service favorites only smart adjacency double tap shake sensitivity blacklist gesture"
+    ),
+    MEDIA_ROTATION(
+        "Media, Pages & Rotation",
+        Icons.Default.Slideshow,
+        "display mode photo video sound audio page count panoramic wide max pages interval timing transition slide fade tumble zoom cut speed rotation order history limit cooldown view history"
+    ),
+    AI_MOTION(
+        "AI Smart Crop & Motion",
+        Icons.Default.AutoFixHigh,
+        "ai smart crop face advanced zoom slack sensitivity manual focal fallback parallax motion strength performance quality low normal high light mode power saver ram battery"
+    ),
+    VISUAL_FILTERS(
+        "Visual Effects & Filters",
+        Icons.Default.BlurOn,
+        "subject focus vignette edge dim dimming intensity blur radius sharpness width spotlight color filter grayscale b&w duotone tritone 2-tone 3-tone palette randomize"
+    ),
+    AUTOMATION(
+        "Automation & Schedules",
+        Icons.Default.Schedule,
+        "automation schedules time preset"
+    ),
+    BACKUP_PRESETS(
+        "Data, Backup & Presets",
+        Icons.Default.Storage,
+        "backup all restore all export presets import presets data management storage json home lock"
+    ),
+    ABOUT(
+        "About & Updates",
+        Icons.Default.Info,
+        "about multi wallpaper version check update release history developer github"
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SettingsScreen(viewModel: HomeViewModel) {
+private fun SettingsScreen(
+    viewModel: HomeViewModel,
+    selectedCategory: SettingsCategory?,
+    onSelectCategory: (SettingsCategory?) -> Unit,
+    searchQuery: String,
+    showCooldownDialog: Boolean,
+    onShowCooldownDialogChange: (Boolean) -> Unit
+) {
     val settingsTarget by viewModel.settingsTarget.collectAsState()
     val totalSeconds by viewModel.intervalSeconds.collectAsState()
     val serviceEnabled by viewModel.serviceEnabled.collectAsState()
@@ -1615,6 +1844,7 @@ fun SettingsScreen(viewModel: HomeViewModel) {
     val sortOrder by viewModel.rotationSortOrder.collectAsState()
     val schedules by viewModel.schedules.collectAsState(initial = emptyList())
     val presets by viewModel.presets.collectAsState(initial = emptyList())
+    val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
     
     var unit by remember(totalSeconds) { 
         mutableStateOf(if (totalSeconds < 60) "Sec" else if (totalSeconds < 3600) "Min" else "Hour") 
@@ -1644,83 +1874,236 @@ fun SettingsScreen(viewModel: HomeViewModel) {
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // --- FIXED HEADER: Settings Target Switcher ---
-            Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp, vertical = 12.dp)) {
-                Text("TARGET SCREEN", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DoubleTapTargetButton(
-                        label = "Home",
-                        icon = Icons.Default.Home,
-                        isSelected = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME,
-                        onSingleTap = { viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.HOME) },
-                        onDoubleTap = { 
-                            viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.HOME)
-                            triggerLiveWallpaperSelection(context, MultiWallpaperHomeService::class.java)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    DoubleTapTargetButton(
-                        label = "Lock",
-                        icon = Icons.Default.Lock,
-                        isSelected = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK,
-                        onSingleTap = { viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.LOCK) },
-                        onDoubleTap = { 
-                            viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.LOCK)
-                            triggerLiveWallpaperSelection(context, MultiWallpaperLockService::class.java)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                
-                var showConfirmCopyDialog by remember { mutableStateOf(false) }
-                val otherTargetName = if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME) "Lock" else "Home"
-                val currentTargetName = if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME) "Home" else "Lock"
+            val trimmedQuery = searchQuery.trim().lowercase()
+            val showHub = selectedCategory == null && trimmedQuery.isEmpty()
 
-                TextButton(
-                    onClick = { showConfirmCopyDialog = true },
-                    modifier = Modifier.align(Alignment.End)
-                ) {
-                    Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Copy from $otherTargetName", fontSize = 11.sp)
-                }
+            // Compact Target Screen bar only on Hub
+            if (showHub) {
+                Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp, vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("TARGET SCREEN", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                        var showConfirmCopyDialog by remember { mutableStateOf(false) }
+                        val otherTargetName = if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME) "Lock" else "Home"
+                        val currentTargetName = if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME) "Home" else "Lock"
 
-                if (showConfirmCopyDialog) {
-                    AlertDialog(
-                        onDismissRequest = { showConfirmCopyDialog = false },
-                        icon = { Icon(Icons.Default.ContentCopy, null, tint = MaterialTheme.colorScheme.primary) },
-                        title = { Text("Copy Settings from $otherTargetName?") },
-                        text = { 
-                            Text("This will overwrite your current $currentTargetName settings (intervals, effects, filters, etc.) with settings from $otherTargetName.") 
-                        },
-                        confirmButton = {
-                            Button(
-                                onClick = {
-                                    showConfirmCopyDialog = false
-                                    viewModel.copySettingsFromOther()
-                                }
-                            ) {
-                                Text("Copy")
-                            }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { showConfirmCopyDialog = false }) {
-                                Text("Cancel")
-                            }
-                        },
-                        shape = RoundedCornerShape(16.dp)
-                    )
+                        TextButton(
+                            onClick = { showConfirmCopyDialog = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy from $otherTargetName", fontSize = 11.sp)
+                        }
+
+                        if (showConfirmCopyDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showConfirmCopyDialog = false },
+                                icon = { Icon(Icons.Default.ContentCopy, null, tint = MaterialTheme.colorScheme.primary) },
+                                title = { Text("Copy Settings from $otherTargetName?") },
+                                text = {
+                                    Text("This will overwrite your current $currentTargetName settings (intervals, effects, filters, etc.) with settings from $otherTargetName.")
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            showConfirmCopyDialog = false
+                                            viewModel.copySettingsFromOther()
+                                        }
+                                    ) {
+                                        Text("Copy")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { showConfirmCopyDialog = false }) {
+                                        Text("Cancel")
+                                    }
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DoubleTapTargetButton(
+                            label = "Home",
+                            icon = Icons.Default.Home,
+                            isSelected = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME,
+                            onSingleTap = { viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.HOME) },
+                            onDoubleTap = {
+                                viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.HOME)
+                                triggerLiveWallpaperSelection(context, MultiWallpaperHomeService::class.java)
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        DoubleTapTargetButton(
+                            label = "Lock",
+                            icon = Icons.Default.Lock,
+                            isSelected = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK,
+                            onSingleTap = { viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.LOCK) },
+                            onDoubleTap = {
+                                viewModel.setSettingsTarget(gustian.multiwallpaper.ui.SettingTarget.LOCK)
+                                triggerLiveWallpaperSelection(context, MultiWallpaperLockService::class.java)
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            fun matchesCategory(cat: SettingsCategory): Boolean {
+                if (selectedCategory != null) return selectedCategory == cat
+                if (trimmedQuery.isEmpty()) return false
+                return cat.title.lowercase().contains(trimmedQuery) ||
+                    cat.keywords.lowercase().contains(trimmedQuery)
+            }
 
             // --- SCROLLABLE CONTENT ---
-            Column(modifier = Modifier.weight(1f).padding(horizontal = 20.dp).verticalScroll(scrollState)) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("GENERAL SETTINGS", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                Spacer(modifier = Modifier.height(16.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .let { if (showHub) it else it.padding(horizontal = 20.dp) }
+                    .verticalScroll(scrollState)
+            ) {
+                if (showHub) {
+                    val categorySummaries = mapOf(
+                        SettingsCategory.GENERAL to "${if (serviceEnabled) "Active" else "Hibernated"}, double tap ${if (doubleTap) "on" else "off"}, shake ${if (shakeEnabled) "on" else "off"}",
+                        SettingsCategory.MEDIA_ROTATION to "${if (mediaMode == "VIDEO_ONLY") "Video" else "Photo"}, $displayValue $unit, ${transition.lowercase()}",
+                        SettingsCategory.AI_MOTION to "Face AI ${if (smartCropEnabled) "on" else "off"}, parallax ${if (parallaxEnabled) "on" else "off"}, ${wallpaperQuality.lowercase()}",
+                        SettingsCategory.VISUAL_FILTERS to "Blur ${if (blurEnabled) "${blurRadius.toInt()}px" else "off"}, dim ${if (dimEnabled) "${(dimIntensity * 100).toInt()}%" else "off"}, ${filterType.lowercase()}",
+                        SettingsCategory.AUTOMATION to if (schedules.isEmpty()) "Time-based schedules & automation" else "${schedules.count { it.isEnabled }}/${schedules.size} active schedule(s)",
+                        SettingsCategory.BACKUP_PRESETS to "Full backup & restore, ${presets.size} preset(s)",
+                        SettingsCategory.ABOUT to "Multi Wallpaper v${BuildConfig.VERSION_NAME}"
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    SettingsCategory.entries.forEach { cat ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectCategory(cat) }
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                cat.icon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(Modifier.width(24.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    cat.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Normal,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    categorySummaries[cat] ?: "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onShowCooldownDialogChange(true) }
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(Modifier.width(24.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Rotation & Release History",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Normal,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "$historyCount image(s) in cooldown • View or release",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    )
+                    Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                        Button(
+                            onClick = { triggerLiveWallpaperSelection(context, MultiWallpaperHomeService::class.java) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Icon(Icons.Default.Wallpaper, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Set Home Wallpaper")
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { triggerLiveWallpaperSelection(context, MultiWallpaperLockService::class.java) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Set Lock Wallpaper")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(32.dp))
+                } else {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    if (trimmedQuery.isNotEmpty() && SettingsCategory.entries.none { matchesCategory(it) }) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Default.SearchOff, null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(12.dp))
+                            Text("No settings match \"$searchQuery\"", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
+                    if (matchesCategory(SettingsCategory.GENERAL)) {
+                        Text("GENERAL SETTINGS", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.height(12.dp))
 
                 // --- Interaction Group ---
                 Card(
@@ -1762,9 +2145,30 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                     }
                 }
 
+                Spacer(modifier = Modifier.height(20.dp))
+                Text("GESTURE GUIDE", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.2f))
+                ) {
+                    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.DeleteSweep, null, tint = MaterialTheme.colorScheme.tertiary)
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column {
+                            Text("Instant Blacklist", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                            val hintText = if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK) "Lock Screen" else "Home Screen"
+                            Text("Tap with 2 fingers on $hintText to remove current wallpaper from rotation.", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(24.dp))
+                } // End GENERAL
+
+                if (matchesCategory(SettingsCategory.MEDIA_ROTATION)) {
                 Text("WALLPAPER MEDIA TYPE", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -1873,6 +2277,195 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
+                Text("TIMING & ROTATION", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Rotation Interval", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            OutlinedTextField(
+                                value = displayValue.toString(),
+                                onValueChange = {
+                                    val v = it.toIntOrNull() ?: 0
+                                    val newSec = when (unit) {
+                                        "Sec" -> v.toFloat()
+                                        "Min" -> (v * 60).toFloat()
+                                        "Hour" -> (v * 3600).toFloat()
+                                        else -> v.toFloat()
+                                    }
+                                    viewModel.setIntervalSeconds(newSec)
+                                },
+                                modifier = Modifier.width(90.dp),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            var expanded by remember { mutableStateOf(false) }
+                            Box {
+                                Button(onClick = { expanded = true }, shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                                    Text(unit, fontSize = 12.sp)
+                                }
+                                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                    listOf("Sec", "Min", "Hour").forEach { u ->
+                                        DropdownMenuItem(text = { Text(u) }, onClick = { unit = u; expanded = false })
+                                    }
+                                }
+                            }
+                        }
+
+                        Slider(
+                            value = displayValue.toFloat().coerceIn(1f, 60f),
+                            onValueChange = {
+                                val rounded = it.roundToInt()
+                                val newSec = when (unit) {
+                                    "Sec" -> rounded.toFloat()
+                                    "Min" -> (rounded * 60).toFloat()
+                                    "Hour" -> (rounded * 3600).toFloat()
+                                    else -> rounded.toFloat()
+                                }
+                                viewModel.setIntervalSeconds(newSec)
+                            },
+                            valueRange = 1f..60f,
+                            steps = 59
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Text("Transition Effect", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp).horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf("slide" to "Slide", "fade" to "Fade", "tumble" to "Tumble", "zoom" to "Zoom", "cut" to "Cut").forEach { (type, label) ->
+                                val selected = transition == type
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { viewModel.setTransitionType(type) },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    border = null
+                                )
+                            }
+                        }
+
+                        if (transition != "cut") {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text("Transition Speed", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Slider(
+                                value = fadeSpeed.toFloat(),
+                                onValueChange = { viewModel.setFadeSpeed(it.roundToInt()) },
+                                valueRange = 5f..50f,
+                                steps = 9
+                            )
+                        }
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Text("Rotation Order", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("RANDOM" to "Random", "FOLDER" to "By Folder").forEach { (type, label) ->
+                                val selected = sortOrder == type
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { viewModel.setRotationSortOrder(type) },
+                                    label = { Text(label, fontSize = 12.sp) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    border = null
+                                )
+                            }
+                        }
+                        if (sortOrder == "FOLDER") {
+                            Text("Smart Adjacency is limited in Folder Order", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp))
+                        }
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        val autoLimitEnabled by viewModel.autoLimitEnabled.collectAsState()
+
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Rotation History Limit", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                TextButton(onClick = { onShowCooldownDialogChange(true) }, contentPadding = PaddingValues(0.dp)) {
+                                    Text("View History ($historyCount)", fontSize = 12.sp)
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Auto", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Spacer(Modifier.width(4.dp))
+                                        Switch(
+                                            checked = autoLimitEnabled,
+                                            onCheckedChange = { viewModel.setAutoLimitEnabled(it) },
+                                            modifier = Modifier.graphicsLayer(scaleX = 0.7f, scaleY = 0.7f)
+                                        )
+                                    }
+
+                                    Box(modifier = Modifier.width(90.dp).height(42.dp)) {
+                                        if (autoLimitEnabled) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.fillMaxSize()
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text("AUTO", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                        } else {
+                                            OutlinedTextField(
+                                                value = historyLimit.toString(),
+                                                onValueChange = {
+                                                    val v = it.toIntOrNull() ?: 0
+                                                    viewModel.setHistoryLimit(v.coerceIn(0, 8000))
+                                                },
+                                                modifier = Modifier.fillMaxSize(),
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                singleLine = true,
+                                                textStyle = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Center),
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Slider(
+                            value = historyLimit.toFloat().coerceIn(10f, 8000f),
+                            onValueChange = { viewModel.setHistoryLimit(it.roundToInt()) },
+                            valueRange = 10f..8000f,
+                            steps = 799,
+                            enabled = !autoLimitEnabled
+                        )
+                        Text(
+                            text = if (autoLimitEnabled) "All ${historyLimit} images (Preset Total)" else "$historyLimit images (Anti-repetition limit)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (autoLimitEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.End)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+                } // End MEDIA_ROTATION
+
+                if (matchesCategory(SettingsCategory.AI_MOTION)) {
                 Text("MOTION & PARALLAX", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -2011,8 +2604,10 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                         SettingRow(title = "Power Saver (Light Mode)", subtitle = "Saves battery & RAM", checked = lightModeEnabled, onCheckedChange = { viewModel.setLightModeEnabled(it) })
                     }
                 }
-
                 Spacer(modifier = Modifier.height(24.dp))
+                } // End AI_MOTION
+
+                if (matchesCategory(SettingsCategory.VISUAL_FILTERS)) {
                 Text("VISUAL EFFECTS", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -2146,204 +2741,6 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
-                Text("GESTURE GUIDE", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.2f))
-                ) {
-                    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.DeleteSweep, null, tint = MaterialTheme.colorScheme.tertiary)
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Column {
-                            Text("Instant Blacklist", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
-                            val hintText = if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK) "Lock Screen" else "Home Screen"
-                            Text("Tap with 2 fingers on $hintText to remove current wallpaper from rotation.", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-                Text("TIMING & EFFECTS", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 12.dp)) {
-                    Text("Rotation Interval", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                    OutlinedTextField(
-                        value = displayValue.toString(),
-                        onValueChange = { 
-                            val v = it.toIntOrNull() ?: 0
-                            val newSec = when(unit) {
-                                "Sec" -> v.toFloat()
-                                "Min" -> (v * 60).toFloat()
-                                "Hour" -> (v * 3600).toFloat()
-                                else -> v.toFloat()
-                            }
-                            viewModel.setIntervalSeconds(newSec)
-                        },
-                        modifier = Modifier.width(90.dp),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    var expanded by remember { mutableStateOf(false) }
-                    Box {
-                        Button(onClick = { expanded = true }, shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { 
-                            Text(unit, fontSize = 12.sp)
-                        }
-                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            listOf("Sec", "Min", "Hour").forEach { u ->
-                                DropdownMenuItem(text = { Text(u) }, onClick = { unit = u; expanded = false })
-                            }
-                        }
-                    }
-                }
-                
-                Slider(
-                    value = displayValue.toFloat().coerceIn(1f, 60f),
-                    onValueChange = { 
-                        val rounded = it.roundToInt()
-                        val newSec = when(unit) {
-                            "Sec" -> rounded.toFloat()
-                            "Min" -> (rounded * 60).toFloat()
-                            "Hour" -> (rounded * 3600).toFloat()
-                            else -> rounded.toFloat()
-                        }
-                        viewModel.setIntervalSeconds(newSec)
-                    },
-                    valueRange = 1f..60f,
-                    steps = 59
-                )
-                
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("Transition Effect", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) { listOf("slide" to "Slide", "fade" to "Fade", "tumble" to "Tumble", "zoom" to "Zoom", "cut" to "Cut").forEach { (type, label) ->
-                        val selected = transition == type
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.setTransitionType(type) },
-                            label = { Text(label, fontSize = 11.sp) },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
-                                selectedLabelColor = MaterialTheme.colorScheme.primary,
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant
-                            ),
-                            border = null
-                        )
-                    }
-                }
-                
-                if (transition != "cut") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text("Transition Speed", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                    Slider(
-                        value = fadeSpeed.toFloat(),
-                        onValueChange = { viewModel.setFadeSpeed(it.roundToInt()) },
-                        valueRange = 5f..50f,
-                        steps = 9
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("Rotation Order", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("RANDOM" to "Random", "FOLDER" to "By Folder").forEach { (type, label) ->
-                        val selected = sortOrder == type
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.setRotationSortOrder(type) },
-                            label = { Text(label, fontSize = 12.sp) },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
-                                selectedLabelColor = MaterialTheme.colorScheme.primary,
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant
-                            ),
-                            border = null
-                        )
-                    }
-                }
-                if (sortOrder == "FOLDER") {
-                    Text("Smart Adjacency is limited in Folder Order", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp))
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-                var showCooldownDialog by remember { mutableStateOf(false) }
-                val autoLimitEnabled by viewModel.autoLimitEnabled.collectAsState()
-
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Rotation History Limit", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                        TextButton(onClick = { showCooldownDialog = true }, contentPadding = PaddingValues(0.dp)) {
-                            Text("View History ($historyCount)", fontSize = 12.sp)
-                        }
-                    }
-                    
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
-                        Column(horizontalAlignment = Alignment.End) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Auto", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(Modifier.width(4.dp))
-                                Switch(
-                                    checked = autoLimitEnabled,
-                                    onCheckedChange = { viewModel.setAutoLimitEnabled(it) },
-                                    modifier = Modifier.graphicsLayer(scaleX = 0.7f, scaleY = 0.7f)
-                                )
-                            }
-                            
-                            Box(modifier = Modifier.width(90.dp).height(42.dp)) {
-                                if (autoLimitEnabled) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxSize()
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text("AUTO", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                } else {
-                                    OutlinedTextField(
-                                        value = historyLimit.toString(),
-                                        onValueChange = { 
-                                            val v = it.toIntOrNull() ?: 0
-                                            viewModel.setHistoryLimit(v.coerceIn(0, 8000))
-                                        },
-                                        modifier = Modifier.fillMaxSize(),
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        singleLine = true,
-                                        textStyle = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Center),
-                                        shape = RoundedCornerShape(12.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                Slider(
-                    value = historyLimit.toFloat().coerceIn(10f, 8000f),
-                    onValueChange = { viewModel.setHistoryLimit(it.roundToInt()) },
-                    valueRange = 10f..8000f,
-                    steps = 799,
-                    enabled = !autoLimitEnabled
-                )
-                Text(
-                    text = if (autoLimitEnabled) "All ${historyLimit} images (Preset Total)" else "$historyLimit images (Anti-repetition limit)", 
-                    style = MaterialTheme.typography.labelSmall, 
-                    color = if (autoLimitEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, 
-                    modifier = Modifier.align(Alignment.End)
-                )
-
-                Spacer(modifier = Modifier.height(32.dp))
                 Text("COLOR FILTERS", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -2577,8 +2974,10 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                         }
                     }
                 }
+                Spacer(modifier = Modifier.height(24.dp))
+                } // End VISUAL_FILTERS
 
-                Spacer(modifier = Modifier.height(32.dp))
+                if (matchesCategory(SettingsCategory.AUTOMATION)) {
                 Text("AUTOMATION", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(12.dp))
                 
@@ -2622,506 +3021,160 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                         }
                     }
                 }
-
-                if (showCooldownDialog) {
-                    val historyList by viewModel.historyList.collectAsState()
-                    val isLoadingHistory by viewModel.isLoadingHistory.collectAsState()
-                    
-                    LaunchedEffect(Unit) {
-                        viewModel.resetAndLoadHistory()
-                    }
-
-                    val selectedUris = remember { mutableStateListOf<String>() }
-                    var previewIndex by remember { mutableStateOf<Int?>(null) }
-                    
-                    AlertDialog(
-                        onDismissRequest = { 
-                            if (selectedUris.isNotEmpty()) selectedUris.clear()
-                            else showCooldownDialog = false 
-                        },
-                        title = { 
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("History ($historyCount)") 
-                                    Text(
-                                        if (selectedUris.isEmpty()) "Click to preview • Long press to mark" 
-                                        else "${selectedUris.size} selected", 
-                                        style = MaterialTheme.typography.labelSmall, 
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                if (selectedUris.isNotEmpty()) {
-                                    IconButton(onClick = { 
-                                        viewModel.removeMultipleFromHistory(selectedUris.toList())
-                                        selectedUris.clear()
-                                        viewModel.resetAndLoadHistory() // Refresh after deletion
-                                    }) {
-                                        Icon(Icons.Default.Delete, "Release Selected", tint = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        },
-                        text = {
-                            if (historyList.isEmpty() && !isLoadingHistory) {
-                                Text("No images in history yet.")
-                            } else {
-                                LazyVerticalGrid(
-                                    columns = GridCells.Fixed(3),
-                                    modifier = Modifier.heightIn(max = 450.dp),
-                                    contentPadding = PaddingValues(4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    itemsIndexed(historyList) { index, uri ->
-                                        // Load more trigger
-                                        if (index >= historyList.size - 10) {
-                                            SideEffect {
-                                                viewModel.loadMoreHistory()
-                                            }
-                                        }
-
-                                        val isSelected = selectedUris.contains(uri)
-                                        Box(
-                                            modifier = Modifier
-                                                .aspectRatio(0.7f)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                                .combinedClickable(
-                                                    onClick = { 
-                                                        if (selectedUris.isNotEmpty()) {
-                                                            if (isSelected) selectedUris.remove(uri) else selectedUris.add(uri)
-                                                        } else {
-                                                            previewIndex = index
-                                                        }
-                                                    },
-                                                    onLongClick = {
-                                                        if (!isSelected) selectedUris.add(uri)
-                                                    }
-                                                )
-                                        ) {
-                                            AsyncImage(
-                                                model = Uri.parse(uri),
-                                                contentDescription = null,
-                                                modifier = Modifier.fillMaxSize().alpha(if (isSelected) 0.6f else 1f),
-                                                contentScale = ContentScale.Crop
-                                            )
-                                            if (isVideoUri(uri)) {
-                                                Surface(
-                                                    color = Color.Black.copy(alpha = 0.65f),
-                                                    shape = RoundedCornerShape(4.dp),
-                                                    modifier = Modifier
-                                                        .align(Alignment.BottomEnd)
-                                                        .padding(6.dp)
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.PlayArrow,
-                                                            contentDescription = null,
-                                                            tint = Color.White,
-                                                            modifier = Modifier.size(10.dp)
-                                                        )
-                                                        Spacer(Modifier.width(2.dp))
-                                                        Text(
-                                                            "VIDEO",
-                                                            color = Color.White,
-                                                            fontSize = 9.sp,
-                                                            fontWeight = FontWeight.Bold
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            if (isSelected) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    if (isLoadingHistory) {
-                                        item(span = { GridItemSpan(3) }) {
-                                            Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                                                CircularProgressIndicator(Modifier.size(24.dp))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        confirmButton = { 
-                            TextButton(onClick = { 
-                                if (selectedUris.isNotEmpty()) selectedUris.clear() 
-                                else showCooldownDialog = false 
-                            }) { 
-                                Text(if (selectedUris.isNotEmpty()) "Cancel" else "Close") 
-                            } 
-                        }
-                    )
-                    
-                    if (previewIndex != null) {
-                        val hasMoreHistory = viewModel.hasMoreHistory()
-                        val pagerState = rememberPagerState(initialPage = previewIndex!!) { 
-                            if (hasMoreHistory) historyList.size + 1 else historyList.size 
-                        }
-                        var scale by remember { mutableFloatStateOf(1f) }
-                        var offset by remember { mutableStateOf(Offset.Zero) }
-                        var containerSize by remember { mutableStateOf(IntSize.Zero) }
-
-                        val animatedScale by animateFloatAsState(targetValue = scale, label = "hist_zoom_scale")
-                        val animatedOffsetX by animateFloatAsState(targetValue = offset.x, label = "hist_pan_offset_x")
-                        val animatedOffsetY by animateFloatAsState(targetValue = offset.y, label = "hist_pan_offset_y")
-
-                        Dialog(
-                            onDismissRequest = { previewIndex = null },
-                            properties = DialogProperties(
-                                usePlatformDefaultWidth = false,
-                                decorFitsSystemWindows = false
-                            )
-                        ) {
-                            val view = LocalView.current
-                            DisposableEffect(view) {
-                                val window = (view.parent as? DialogWindowProvider)?.window
-                                if (window != null) {
-                                    WindowCompat.setDecorFitsSystemWindows(window, false)
-                                    window.statusBarColor = android.graphics.Color.TRANSPARENT
-                                    window.navigationBarColor = android.graphics.Color.TRANSPARENT
-                                }
-                                onDispose {}
-                            }
-
-                            Box(modifier = Modifier
-                                .fillMaxSize()
-                                .onSizeChanged { containerSize = it }
-                                .background(Color.Black.copy(alpha = 0.95f))
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onDoubleTap = {
-                                            if (scale > 1.1f) {
-                                                scale = 1f
-                                                offset = Offset.Zero
-                                            } else {
-                                                scale = 2.5f
-                                                offset = Offset.Zero
-                                            }
-                                        }
-                                    )
-                                }
-                                .pointerInput(Unit) {
-                                    detectTransformGestures { _, pan, zoom, _ ->
-                                        val newScale = (scale * zoom).coerceIn(1f, 5f)
-                                        scale = newScale
-                                        if (newScale > 1f && containerSize.width > 0 && containerSize.height > 0) {
-                                            val maxX = (containerSize.width / 2f) * (newScale - 1f)
-                                            val maxY = (containerSize.height / 2f) * (newScale - 1f)
-                                            val newOffset = offset + pan
-                                            offset = Offset(
-                                                x = newOffset.x.coerceIn(-maxX, maxX),
-                                                y = newOffset.y.coerceIn(-maxY, maxY)
-                                            )
-                                        } else {
-                                            offset = Offset.Zero
-                                        }
-                                    }
-                                }
-                            ) {
-                                HorizontalPager(
-                                    state = pagerState,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clipToBounds(),
-                                    pageSpacing = 16.dp,
-                                    userScrollEnabled = scale <= 1.05f,
-                                    key = { index -> 
-                                        if (index < historyList.size) historyList[index] 
-                                        else "loading_${historyList.size}" 
-                                    }
-                                ) { page ->
-                                    if (page >= historyList.size) {
-                                        // Load more trigger in pager
-                                        LaunchedEffect(Unit) {
-                                            viewModel.loadMoreHistory()
-                                        }
-                                        Box(
-                                            Modifier
-                                                .fillMaxSize()
-                                                .statusBarsPadding()
-                                                .navigationBarsPadding(),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            CircularProgressIndicator(color = Color.White)
-                                        }
-                                        return@HorizontalPager
-                                    }
-
-                                    // Reset zoom when page changes
-                                    LaunchedEffect(page) {
-                                        scale = 1f
-                                        offset = Offset.Zero
-                                    }
-
-                                    val uri = historyList[page]
-                                    val currentFavorites by viewModel.favorites.collectAsState(initial = emptyList())
-                                    val favorite = currentFavorites.any { it.uriString == uri }
-                                    
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .graphicsLayer {
-                                                val isCurrentPage = page == pagerState.currentPage
-                                                scaleX = if (isCurrentPage) animatedScale else 1f
-                                                scaleY = if (isCurrentPage) animatedScale else 1f
-                                                translationX = if (isCurrentPage) animatedOffsetX else 0f
-                                                translationY = if (isCurrentPage) animatedOffsetY else 0f
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .statusBarsPadding()
-                                                .navigationBarsPadding()
-                                                .padding(16.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.Center
-                                        ) {
-                                            if (isVideoUri(uri)) {
-                                                VideoPlayerPreview(
-                                                    uri = Uri.parse(uri),
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .weight(1f)
-                                                        .clip(RoundedCornerShape(12.dp)),
-                                                    isPlaying = (page == pagerState.currentPage)
-                                                )
-                                            } else {
-                                                AsyncImage(
-                                                    model = Uri.parse(uri),
-                                                    contentDescription = null,
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .weight(1f)
-                                                        .clip(RoundedCornerShape(12.dp)),
-                                                    contentScale = ContentScale.Fit
-                                            )
-                                        }
-                                        Spacer(Modifier.height(16.dp))
-                                        val cleanName = remember(uri) {
-                                            val rawName = uri.substringAfterLast("/")
-                                            try { android.net.Uri.decode(rawName) } catch (e: Exception) { rawName }
-                                        }
-                                        Text(
-                                            text = cleanName, 
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold, 
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(Modifier.height(16.dp))
-                                        
-                                        // Paging indicator
-                                        Text(
-                                            text = "Item ${page + 1} of $historyCount",
-                                            color = Color.White.copy(alpha = 0.6f),
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                        Spacer(Modifier.height(8.dp))
-
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .navigationBarsPadding()
-                                                .padding(bottom = 32.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            IconButton(
-                                                onClick = { 
-                                                    val displayName = uri.substringAfterLast("/")
-                                                    val folderUri = uri.substringBeforeLast("/")
-                                                    viewModel.toggleFavorite(WallpaperImg(uri, folderUri, displayName, favorite))
-                                                },
-                                                modifier = Modifier.background(Color.White.copy(alpha = 0.2f), CircleShape)
-                                            ) {
-                                                Icon(if (favorite) Icons.Default.Star else Icons.Default.StarOutline, null, tint = if (favorite) Color.Yellow else Color.White)
-                                            }
-                                            
-                                            Button(
-                                                onClick = { 
-                                                    val displayName = uri.substringAfterLast("/")
-                                                    val folderUri = uri.substringBeforeLast("/")
-                                                    viewModel.blacklistCurrentUri(uri, folderUri, displayName)
-                                                    viewModel.resetAndLoadHistory() // Refresh the centralized list
-                                                    if (historyList.isEmpty()) previewIndex = null
-                                                },
-                                                modifier = Modifier.weight(1f),
-                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                                            ) {
-                                                Icon(Icons.Default.Block, null)
-                                                Spacer(Modifier.width(8.dp))
-                                                Text("Blacklist")
-                                            }
-
-                                            Button(
-                                                onClick = { 
-                                                    viewModel.removeFromHistory(uri)
-                                                    viewModel.resetAndLoadHistory() // Refresh the centralized list
-                                                    if (historyList.isEmpty()) previewIndex = null
-                                                },
-                                                modifier = Modifier.weight(1f),
-                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                                            ) {
-                                                Text("Release")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                                
-                            // Close button on top
-                            IconButton(
-                                onClick = { previewIndex = null },
-                                modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(16.dp)
-                            ) {
-                                Icon(Icons.Default.Close, null, tint = Color.White)
-                            }
-                        }
-                    }
-                }
-                
-                // --- PRESET MANAGEMENT ---
-                Text("PRESET MANAGEMENT", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(modifier = Modifier.height(12.dp))
-                
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val scope = rememberCoroutineScope()
-                    
-                    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-                        uri?.let {
-                            scope.launch {
-                                val json = viewModel.getPresetsJson()
-                                if (json != null) {
-                                    try {
-                                        context.contentResolver.openOutputStream(it)?.use { output ->
-                                            output.write(json.toByteArray())
-                                        }
-                                        Toast.makeText(context, "Presets exported successfully!", Toast.LENGTH_SHORT).show()
-                                    } catch (e: Exception) {
-                                        Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-                        uri?.let {
-                            context.contentResolver.openInputStream(it)?.use { input ->
-                                val json = input.bufferedReader().use { r -> r.readText() }
-                                viewModel.importPresets(json)
-                            }
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = { 
-                            val targetName = settingsTarget.name.lowercase()
-                            exportLauncher.launch("multi_wallpaper_presets_$targetName.json") 
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.Upload, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Export Presets")
-                    }
-                    
-                    OutlinedButton(
-                        onClick = { importLauncher.launch("application/json") },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.Download, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Import Presets")
-                    }
-                }
-
                 Spacer(modifier = Modifier.height(24.dp))
+                } // End AUTOMATION
                 
-                // --- FULL BACKUP (Total Sync) ---
-                Text("DATA MANAGEMENT (TOTAL BACKUP - HOME & LOCK)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (matchesCategory(SettingsCategory.BACKUP_PRESETS)) {
+                Text("DATA MANAGEMENT (TOTAL BACKUP - HOME & LOCK)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(12.dp))
-                
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val scope = rememberCoroutineScope()
-                    
-                    val fullExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-                        uri?.let {
-                            scope.launch {
-                                val json = viewModel.getFullBackupJson()
-                                if (json != null) {
-                                    try {
-                                        context.contentResolver.openOutputStream(it)?.use { output ->
-                                            output.write(json.toByteArray(Charsets.UTF_8))
-                                            output.flush()
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("Full Backup & Restore", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Saves & restores folders, favorites, blacklist, schedules, presets, palettes, and settings for both Home & Lock.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val scope = rememberCoroutineScope()
+
+                            val fullExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+                                uri?.let {
+                                    scope.launch {
+                                        val json = viewModel.getFullBackupJson()
+                                        if (json != null) {
+                                            try {
+                                                context.contentResolver.openOutputStream(it)?.use { output ->
+                                                    output.write(json.toByteArray(Charsets.UTF_8))
+                                                    output.flush()
+                                                }
+                                                Toast.makeText(context, "Full Backup exported (Home & Lock)!", Toast.LENGTH_SHORT).show()
+                                            } catch (e: Exception) {
+                                                Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                            }
+                                        } else {
+                                            Toast.makeText(context, "Export failed: Could not generate backup data", Toast.LENGTH_LONG).show()
                                         }
-                                        Toast.makeText(context, "Full Backup exported (Home & Lock)!", Toast.LENGTH_SHORT).show()
-                                    } catch (e: Exception) {
-                                        Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
                                     }
-                                } else {
-                                    Toast.makeText(context, "Export failed: Could not generate backup data", Toast.LENGTH_LONG).show()
                                 }
                             }
-                        }
-                    }
 
-                    val fullImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-                        uri?.let {
-                            context.contentResolver.openInputStream(it)?.use { input ->
-                                val json = input.bufferedReader().use { r -> r.readText() }
-                                viewModel.importFullBackup(json)
+                            val fullImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                                uri?.let {
+                                    context.contentResolver.openInputStream(it)?.use { input ->
+                                        val json = input.bufferedReader().use { r -> r.readText() }
+                                        viewModel.importFullBackup(json)
+                                    }
+                                }
+                            }
+
+                            Button(
+                                onClick = { fullExportLauncher.launch("multi_wallpaper_full_backup.json") },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Backup, null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Backup All")
+                            }
+
+                            OutlinedButton(
+                                onClick = { fullImportLauncher.launch("application/json") },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Restore, null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Restore All")
                             }
                         }
-                    }
-
-                    Button(
-                        onClick = { 
-                            fullExportLauncher.launch("multi_wallpaper_full_backup.json") 
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                    ) {
-                        Icon(Icons.Default.Backup, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Backup All")
-                    }
-                    
-                    Button(
-                        onClick = { fullImportLauncher.launch("application/json") },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                    ) {
-                        Icon(Icons.Default.Restore, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Restore All")
                     }
                 }
 
-                Spacer(modifier = Modifier.height(32.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(16.dp))
-                Text("ABOUT", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(modifier = Modifier.height(20.dp))
+                Text("PRESET MANAGEMENT", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.height(12.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            "Presets JSON (${if (settingsTarget == gustian.multiwallpaper.ui.SettingTarget.HOME) "Home" else "Lock"})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Export or import saved presets for the active target screen.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val scope = rememberCoroutineScope()
+
+                            val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+                                uri?.let {
+                                    scope.launch {
+                                        val json = viewModel.getPresetsJson()
+                                        if (json != null) {
+                                            try {
+                                                context.contentResolver.openOutputStream(it)?.use { output ->
+                                                    output.write(json.toByteArray())
+                                                }
+                                                Toast.makeText(context, "Presets exported successfully!", Toast.LENGTH_SHORT).show()
+                                            } catch (e: Exception) {
+                                                Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                                uri?.let {
+                                    context.contentResolver.openInputStream(it)?.use { input ->
+                                        val json = input.bufferedReader().use { r -> r.readText() }
+                                        viewModel.importPresets(json)
+                                    }
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val targetName = settingsTarget.name.lowercase()
+                                    exportLauncher.launch("multi_wallpaper_presets_$targetName.json")
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Upload, null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Export")
+                            }
+
+                            OutlinedButton(
+                                onClick = { importLauncher.launch("application/json") },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Download, null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Import")
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+                } // End BACKUP_PRESETS
+
+                if (matchesCategory(SettingsCategory.ABOUT)) {
+                Text("ABOUT", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.height(12.dp))
                 Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text("Multi Wallpaper Live", fontWeight = FontWeight.Bold)
@@ -3182,29 +3235,203 @@ fun SettingsScreen(viewModel: HomeViewModel) {
                         Text("GitHub: Genesfi/multiwallpaper", color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Genesfi/multiwallpaper"))) })
                     }
                 }
-                Spacer(modifier = Modifier.height(24.dp))
-                Button(
-                    onClick = { triggerLiveWallpaperSelection(context, MultiWallpaperHomeService::class.java) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(16.dp)
-                ) { 
-                    Icon(Icons.Default.Wallpaper, null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Set Home Wallpaper") 
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { triggerLiveWallpaperSelection(context, MultiWallpaperLockService::class.java) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(16.dp)
-                ) { 
-                    Icon(Icons.Default.Lock, null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Set Lock Wallpaper") 
-                }
                 Spacer(modifier = Modifier.height(40.dp))
+                } // End ABOUT
+                } // End Sub-page / Search branch
+            }
+        }
+
+        // --- ROTATION HISTORY DIALOG (Accessible from Hub, TopBar, or Media & Rotation) ---
+        if (showCooldownDialog) {
+            val historyList by viewModel.historyList.collectAsState()
+            val isLoadingHistory by viewModel.isLoadingHistory.collectAsState()
+
+            LaunchedEffect(settingsTarget) {
+                viewModel.resetAndLoadHistory()
+            }
+
+            val selectedUris = remember { mutableStateListOf<String>() }
+            var previewIndex by remember { mutableStateOf<Int?>(null) }
+
+            AlertDialog(
+                onDismissRequest = {
+                    if (selectedUris.isNotEmpty()) selectedUris.clear()
+                    else onShowCooldownDialogChange(false)
+                },
+                title = {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("History ($historyCount)")
+                            Text(
+                                if (selectedUris.isEmpty()) "Click to preview • Long press to mark"
+                                else "${selectedUris.size} selected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (selectedUris.isNotEmpty()) {
+                            IconButton(onClick = {
+                                viewModel.removeMultipleFromHistory(selectedUris.toList())
+                                selectedUris.clear()
+                                viewModel.resetAndLoadHistory()
+                            }) {
+                                Icon(Icons.Default.Delete, "Release Selected", tint = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                },
+                text = {
+                    if (historyList.isEmpty() && !isLoadingHistory) {
+                        Text("No images in history yet.")
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            modifier = Modifier.heightIn(max = 450.dp),
+                            contentPadding = PaddingValues(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            itemsIndexed(historyList) { index, uri ->
+                                if (index >= historyList.size - 10) {
+                                    SideEffect {
+                                        viewModel.loadMoreHistory()
+                                    }
+                                }
+
+                                val isSelected = selectedUris.contains(uri)
+                                Box(
+                                    modifier = Modifier
+                                        .aspectRatio(0.7f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (selectedUris.isNotEmpty()) {
+                                                    if (isSelected) selectedUris.remove(uri) else selectedUris.add(uri)
+                                                } else {
+                                                    previewIndex = index
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!isSelected) selectedUris.add(uri)
+                                            }
+                                        )
+                                ) {
+                                    AsyncImage(
+                                        model = Uri.parse(uri),
+                                        contentDescription = null,
+                                        modifier = Modifier.fillMaxSize().alpha(if (isSelected) 0.6f else 1f),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                    if (isVideoUri(uri)) {
+                                        Surface(
+                                            color = Color.Black.copy(alpha = 0.65f),
+                                            shape = RoundedCornerShape(4.dp),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(6.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.PlayArrow,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(10.dp)
+                                                )
+                                                Spacer(Modifier.width(2.dp))
+                                                Text(
+                                                    "VIDEO",
+                                                    color = Color.White,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (isSelected) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (isLoadingHistory) {
+                                item(span = { GridItemSpan(3) }) {
+                                    Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(Modifier.size(24.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        if (selectedUris.isNotEmpty()) selectedUris.clear()
+                        else onShowCooldownDialogChange(false)
+                    }) {
+                        Text(if (selectedUris.isNotEmpty()) "Cancel" else "Close")
+                    }
+                }
+            )
+
+            if (previewIndex != null) {
+                val scannedMap = remember(scannedImages) { scannedImages.associateBy { it.uriString } }
+                val favMap = remember(favorites) { favorites.associateBy { it.uriString } }
+                val historyImgs = remember(historyList, scannedMap, favMap) {
+                    historyList.map { uri ->
+                        val scanned = scannedMap[uri]
+                        val fav = favMap[uri]
+                        val rawName = uri.substringAfterLast("/")
+                        val cleanName = try { Uri.decode(rawName) } catch (_: Exception) { rawName }
+                        WallpaperImg(
+                            uriString = uri,
+                            folderUriString = scanned?.folderUriString ?: fav?.folderUriString ?: uri.substringBeforeLast("/"),
+                            displayName = scanned?.displayName ?: fav?.displayName ?: cleanName,
+                            isFavorite = fav != null,
+                            date = scanned?.date ?: 0L,
+                            focalX = scanned?.focalX ?: fav?.focalX,
+                            focalY = scanned?.focalY ?: fav?.focalY,
+                            isVideo = scanned?.isVideo ?: fav?.isVideo ?: isVideoUri(uri)
+                        )
+                    }
+                }
+
+                if (historyImgs.isNotEmpty()) {
+                    ImageDetailDialog(
+                        images = historyImgs,
+                        initialIndex = previewIndex!!.coerceIn(0, historyImgs.size - 1),
+                        onDismiss = { previewIndex = null },
+                        onToggleFavorite = { viewModel.toggleFavorite(it) },
+                        onBlacklist = { img ->
+                            viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
+                            viewModel.resetAndLoadHistory()
+                            previewIndex = null
+                        },
+                        isWebtoonMode = webtoonViewMode,
+                        onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
+                        onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) },
+                        onRelease = { img ->
+                            viewModel.removeFromHistory(img.uriString)
+                            viewModel.resetAndLoadHistory()
+                            previewIndex = null
+                        },
+                        onLoadMore = {
+                            if (viewModel.hasMoreHistory()) {
+                                viewModel.loadMoreHistory()
+                            }
+                        }
+                    )
+                }
             }
         }
 
@@ -3373,7 +3600,6 @@ fun SettingsScreen(viewModel: HomeViewModel) {
             }
         }
     }
-}
 }
 
 @Composable
@@ -3559,10 +3785,54 @@ fun ImageDetailDialog(
     initialIndex: Int,
     onDismiss: () -> Unit,
     onToggleFavorite: (WallpaperImg) -> Unit,
-    onBlacklist: (WallpaperImg) -> Unit
+    onBlacklist: (WallpaperImg) -> Unit,
+    isWebtoonMode: Boolean = false,
+    onToggleWebtoonMode: (() -> Unit)? = null,
+    onDetectSmartCrop: ((WallpaperImg) -> Unit)? = null,
+    onRelease: ((WallpaperImg) -> Unit)? = null,
+    onLoadMore: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val pagerState = rememberPagerState(initialPage = initialIndex) { images.size }
+    val safeInitial = initialIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0))
+    val pagerState = rememberPagerState(initialPage = safeInitial) { images.size }
+    val webtoonListState = rememberLazyListState(initialFirstVisibleItemIndex = safeInitial)
+
+    val webtoonCurrentIndex by remember(images.size) {
+        derivedStateOf {
+            val info = webtoonListState.layoutInfo
+            val visibleItems = info.visibleItemsInfo
+            if (visibleItems.isEmpty()) {
+                webtoonListState.firstVisibleItemIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0))
+            } else {
+                val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
+                visibleItems.minByOrNull { item ->
+                    kotlin.math.abs((item.offset + item.size / 2) - viewportCenter)
+                }?.index?.coerceIn(0, (images.size - 1).coerceAtLeast(0)) ?: 0
+            }
+        }
+    }
+
+    val currentIndex = if (isWebtoonMode) webtoonCurrentIndex else pagerState.currentPage
+
+    // Keep position synced when toggling between Slide and Webtoon modes
+    LaunchedEffect(isWebtoonMode) {
+        if (images.isNotEmpty()) {
+            if (isWebtoonMode) {
+                val target = pagerState.currentPage.coerceIn(0, images.size - 1)
+                webtoonListState.scrollToItem(target)
+            } else {
+                val target = webtoonCurrentIndex.coerceIn(0, images.size - 1)
+                pagerState.scrollToPage(target)
+            }
+        }
+    }
+
+    // Trigger pagination when approaching end of list (e.g. Rotation History)
+    LaunchedEffect(currentIndex, images.size) {
+        if (images.isNotEmpty() && currentIndex >= images.size - 3) {
+            onLoadMore?.invoke()
+        }
+    }
 
     // Zoom & Pan states
     var scale by remember { mutableFloatStateOf(1f) }
@@ -3582,15 +3852,23 @@ fun ImageDetailDialog(
 
     // Active video player and playback state tracked per page
     val activePlayers = remember { mutableStateMapOf<Int, ExoPlayer>() }
-    val currentVideoPlayer = activePlayers[pagerState.currentPage]
+    val currentVideoPlayer = activePlayers[currentIndex]
     var videoDurationMs by remember { mutableLongStateOf(0L) }
     var videoPositionMs by remember { mutableLongStateOf(0L) }
     var isVideoPlaying by remember { mutableStateOf(true) }
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
 
+    // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
+    val activeImgForAi = images.getOrNull(currentIndex)
+    LaunchedEffect(activeImgForAi?.uriString) {
+        if (activeImgForAi != null && !activeImgForAi.isVideo && (activeImgForAi.focalX == null || activeImgForAi.focalY == null)) {
+            onDetectSmartCrop?.invoke(activeImgForAi)
+        }
+    }
+
     // Periodically sync position and duration with current player
-    LaunchedEffect(currentVideoPlayer, pagerState.currentPage) {
+    LaunchedEffect(currentVideoPlayer, currentIndex) {
         val player = currentVideoPlayer
         if (player != null) {
             while (isActive) {
@@ -3632,6 +3910,15 @@ fun ImageDetailDialog(
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 window.statusBarColor = android.graphics.Color.TRANSPARENT
                 window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.isStatusBarContrastEnforced = false
+                    window.isNavigationBarContrastEnforced = false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
             }
             onDispose {}
         }
@@ -3673,87 +3960,154 @@ fun ImageDetailDialog(
                     }
                 }
         ) {
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clipToBounds(),
-                pageSpacing = 16.dp,
-                userScrollEnabled = scale <= 1.05f,
-                beyondViewportPageCount = 1
-            ) { page ->
-                // Reset zoom when page changes
-                LaunchedEffect(pagerState.currentPage) {
-                    scale = 1f
-                    offset = Offset.Zero
-                }
-
-                val img = images.getOrNull(page) ?: return@HorizontalPager
-
-                if (img.isVideo) {
-                    Box(
+            if (isWebtoonMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = animatedScale
+                            scaleY = animatedScale
+                            translationX = animatedOffsetX
+                            translationY = animatedOffsetY
+                        }
+                ) {
+                    LazyColumn(
+                        state = webtoonListState,
                         modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
+                        userScrollEnabled = scale <= 1.05f
                     ) {
-                        VideoPlayerPreview(
-                            uri = Uri.parse(img.uriString),
-                            modifier = Modifier.fillMaxSize(),
-                            isPlaying = (page == pagerState.currentPage),
-                            onPlayerReady = { player ->
-                                if (player != null) {
-                                    activePlayers[page] = player
-                                } else {
-                                    activePlayers.remove(page)
+                        itemsIndexed(images, key = { idx, item -> "${item.uriString}_$idx" }) { page, itemImg ->
+                            if (itemImg.isVideo) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(9f / 16f),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    VideoPlayerPreview(
+                                        uri = Uri.parse(itemImg.uriString),
+                                        modifier = Modifier.fillMaxSize(),
+                                        isPlaying = (page == currentIndex),
+                                        onPlayerReady = { player ->
+                                            if (player != null) {
+                                                activePlayers[page] = player
+                                            } else {
+                                                activePlayers.remove(page)
+                                            }
+                                        },
+                                        onTap = { isUiVisible = !isUiVisible }
+                                    )
                                 }
-                            },
-                            onTap = { isUiVisible = !isUiVisible }
-                        )
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val isCurrentPage = page == pagerState.currentPage
-                                scaleX = if (isCurrentPage) animatedScale else 1f
-                                scaleY = if (isCurrentPage) animatedScale else 1f
-                                translationX = if (isCurrentPage) animatedOffsetX else 0f
-                                translationY = if (isCurrentPage) animatedOffsetY else 0f
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val focalPoint = remember(img, isSmartPreview) {
-                            if (isSmartPreview && img.focalX != null && img.focalY != null) {
-                                androidx.compose.ui.graphics.TransformOrigin(img.focalX, img.focalY)
                             } else {
-                                androidx.compose.ui.graphics.TransformOrigin.Center
+                                val focalPoint = remember(itemImg, isSmartPreview) {
+                                    if (isSmartPreview && itemImg.focalX != null && itemImg.focalY != null) {
+                                        androidx.compose.ui.graphics.TransformOrigin(itemImg.focalX, itemImg.focalY)
+                                    } else {
+                                        androidx.compose.ui.graphics.TransformOrigin.Center
+                                    }
+                                }
+                                AsyncImage(
+                                    model = Uri.parse(itemImg.uriString),
+                                    contentDescription = null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clipToBounds()
+                                        .graphicsLayer {
+                                            if (isSmartPreview && itemImg.focalX != null && itemImg.focalY != null) {
+                                                transformOrigin = focalPoint
+                                                scaleX = 1.35f
+                                                scaleY = 1.35f
+                                            }
+                                        },
+                                    contentScale = ContentScale.FillWidth
+                                )
                             }
                         }
+                    }
+                }
+            } else {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds(),
+                    pageSpacing = 16.dp,
+                    userScrollEnabled = scale <= 1.05f,
+                    beyondViewportPageCount = 1
+                ) { page ->
+                    // Reset zoom when page changes
+                    LaunchedEffect(pagerState.currentPage) {
+                        scale = 1f
+                        offset = Offset.Zero
+                    }
 
-                        AsyncImage(
-                            model = Uri.parse(img.uriString),
-                            contentDescription = null,
+                    val img = images.getOrNull(page) ?: return@HorizontalPager
+
+                    if (img.isVideo) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            VideoPlayerPreview(
+                                uri = Uri.parse(img.uriString),
+                                modifier = Modifier.fillMaxSize(),
+                                isPlaying = (page == pagerState.currentPage),
+                                onPlayerReady = { player ->
+                                    if (player != null) {
+                                        activePlayers[page] = player
+                                    } else {
+                                        activePlayers.remove(page)
+                                    }
+                                },
+                                onTap = { isUiVisible = !isUiVisible }
+                            )
+                        }
+                    } else {
+                        Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    if (isSmartPreview && img.focalX != null && img.focalY != null) {
-                                        transformOrigin = focalPoint
-                                        scaleX = 1.35f // Default AI Slack simulation
-                                        scaleY = 1.35f
-                                    }
+                                    val isCurrentPage = page == pagerState.currentPage
+                                    scaleX = if (isCurrentPage) animatedScale else 1f
+                                    scaleY = if (isCurrentPage) animatedScale else 1f
+                                    translationX = if (isCurrentPage) animatedOffsetX else 0f
+                                    translationY = if (isCurrentPage) animatedOffsetY else 0f
                                 },
-                            contentScale = if (isSmartPreview) ContentScale.Crop else ContentScale.Fit
-                        )
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val focalPoint = remember(img, isSmartPreview) {
+                                if (isSmartPreview && img.focalX != null && img.focalY != null) {
+                                    androidx.compose.ui.graphics.TransformOrigin(img.focalX, img.focalY)
+                                } else {
+                                    androidx.compose.ui.graphics.TransformOrigin.Center
+                                }
+                            }
+
+                            AsyncImage(
+                                model = Uri.parse(img.uriString),
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        if (isSmartPreview && img.focalX != null && img.focalY != null) {
+                                            transformOrigin = focalPoint
+                                            scaleX = 1.35f // Default AI Slack simulation
+                                            scaleY = 1.35f
+                                        }
+                                    },
+                                contentScale = if (isSmartPreview) ContentScale.Crop else ContentScale.Fit
+                            )
+                        }
                     }
                 }
             }
 
-            val currentIndex = pagerState.currentPage
             val img = images.getOrNull(currentIndex)
             
             if (img != null) {
-                // Navigation Overlays (Arrows) - Only show if not zoomed and UI is visible
-                if (scale <= 1.05f) {
+                // Navigation Overlays (Arrows) - Only in Slide mode when not zoomed and UI is visible
+                if (!isWebtoonMode && scale <= 1.05f) {
                     AnimatedVisibility(
                         visible = isUiVisible,
                         enter = fadeIn(),
@@ -3799,7 +4153,7 @@ fun ImageDetailDialog(
                     }
                 }
 
-                // Top Bar (Soft gradient with shadow for clear visibility over bright images)
+                // Top Bar (Clean floating pills — no heavy dark gradient banner covering images)
                 AnimatedVisibility(
                     visible = isUiVisible,
                     enter = fadeIn(),
@@ -3809,17 +4163,17 @@ fun ImageDetailDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(
-                                androidx.compose.ui.graphics.Brush.verticalGradient(
-                                    colors = listOf(Color.Black.copy(alpha = 0.85f), Color.Transparent)
-                                )
-                            )
                             .statusBarsPadding()
-                            .padding(top = 12.dp, bottom = 24.dp, start = 20.dp, end = 20.dp),
+                            .padding(top = 10.dp, bottom = 10.dp, start = 16.dp, end = 16.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.50f), RoundedCornerShape(16.dp))
+                                .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
                             Text(
                                 text = "${currentIndex + 1} / ${images.size}",
                                 color = Color.White,
@@ -3834,7 +4188,19 @@ fun ImageDetailDialog(
                             )
                             if (isSmartPreview && !img.isVideo) {
                                 Text(
-                                    "Wallpaper Preview Mode",
+                                    if (img.focalX != null && img.focalY != null) "Wallpaper Preview (Face AI)" else "Wallpaper Preview (Detecting AI...)",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        shadow = androidx.compose.ui.graphics.Shadow(
+                                            color = Color.Black.copy(alpha = 0.9f),
+                                            offset = Offset(1f, 1f),
+                                            blurRadius = 3f
+                                        )
+                                    )
+                                )
+                            } else if (!img.isVideo && img.focalX != null && img.focalY != null) {
+                                Text(
+                                    "Face AI Ready • ${if (isWebtoonMode) "Webtoon" else "Slide"}",
                                     color = MaterialTheme.colorScheme.primary,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         shadow = androidx.compose.ui.graphics.Shadow(
@@ -3846,8 +4212,20 @@ fun ImageDetailDialog(
                                 )
                             } else if (img.isVideo) {
                                 Text(
-                                    "Video Preview",
+                                    "Video Preview • ${if (isWebtoonMode) "Webtoon" else "Slide"}",
                                     color = Color.White.copy(alpha = 0.8f),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        shadow = androidx.compose.ui.graphics.Shadow(
+                                            color = Color.Black.copy(alpha = 0.9f),
+                                            offset = Offset(1f, 1f),
+                                            blurRadius = 3f
+                                        )
+                                    )
+                                )
+                            } else if (isWebtoonMode) {
+                                Text(
+                                    "Webtoon Mode",
+                                    color = MaterialTheme.colorScheme.primary,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         shadow = androidx.compose.ui.graphics.Shadow(
                                             color = Color.Black.copy(alpha = 0.9f),
@@ -3858,13 +4236,40 @@ fun ImageDetailDialog(
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Default.Close, null, tint = Color.White)
+                            if (onToggleWebtoonMode != null) {
+                                IconButton(
+                                    onClick = {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                        onToggleWebtoonMode()
+                                    },
+                                    modifier = Modifier
+                                        .background(
+                                            if (isWebtoonMode) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                            else Color.Black.copy(alpha = 0.5f),
+                                            CircleShape
+                                        )
+                                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isWebtoonMode) Icons.Default.ViewCarousel else Icons.Default.ViewAgenda,
+                                        contentDescription = if (isWebtoonMode) "Switch to Slide Mode" else "Switch to Webtoon Mode",
+                                        tint = Color.White
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier
+                                    .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                            ) {
+                                Icon(Icons.Default.Close, null, tint = Color.White)
+                            }
                         }
                     }
                 }
@@ -4132,6 +4537,23 @@ fun ImageDetailDialog(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
+
+                                if (onRelease != null) {
+                                    IconButton(
+                                        onClick = { onRelease(img) },
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                                            .border(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f), CircleShape)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Replay,
+                                            contentDescription = "Release from History",
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -4139,7 +4561,7 @@ fun ImageDetailDialog(
 
                 // File Location Details Dialog Overlay
                 if (showLocationDialog) {
-                    val currentImg = images.getOrNull(pagerState.currentPage)
+                    val currentImg = images.getOrNull(currentIndex)
                     if (currentImg != null) {
                         val folderRaw = currentImg.folderUriString.ifEmpty { currentImg.uriString }
                         val parsedFolder = Uri.parse(folderRaw)
@@ -4349,6 +4771,15 @@ fun ManualFocalEditorDialog(viewModel: HomeViewModel, onDismiss: () -> Unit) {
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 window.statusBarColor = android.graphics.Color.TRANSPARENT
                 window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.isStatusBarContrastEnforced = false
+                    window.isNavigationBarContrastEnforced = false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
             }
             onDispose {}
         }

@@ -59,6 +59,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
@@ -76,8 +77,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private val recentHistories = mutableMapOf<String, LinkedHashSet<String>>()
         private const val DEFAULT_MAX_HISTORY = 150
 
-        // SHARED RESOURCES (AI & Jam) - Irit RAM & CPU
-        private var globalFaceDetector: com.google.mlkit.vision.face.FaceDetector? = null
+        // SHARED RESOURCES (Jam & Schedules) - Irit RAM & CPU
         private var timeTickReceiver: BroadcastReceiver? = null
         private var scheduleReloadReceiver: BroadcastReceiver? = null
         private val engines = mutableListOf<MultiWallpaperEngine>()
@@ -113,20 +113,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             } else {
                 registerReceiver(timeTickReceiver, filter)
             }
-                if (scheduleReloadReceiver == null) {
-                scheduleReloadReceiver = object : BroadcastReceiver() {
-                    override fun onReceive(context: Context?, intent: Intent?) {
-                        synchronized(engines) { engines.forEach { it.checkSchedules() } }
-                    }
-                }
-                val filter = IntentFilter("gustian.multiwallpaper.RELOAD_SCHEDULES")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    registerReceiver(scheduleReloadReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                } else {
-                    @Suppress("UnspecifiedRegisterReceiverFlag")
-                    registerReceiver(scheduleReloadReceiver, filter)
-                }
-            }
         }
 
         if (scheduleReloadReceiver == null) {
@@ -151,8 +137,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         scheduleReloadReceiver?.let { unregisterReceiver(it) }
         timeTickReceiver = null
         scheduleReloadReceiver = null
-        globalFaceDetector?.close()
-        globalFaceDetector = null
+        SmartCropEngine.release()
     }
 
     private var activeEngine: MultiWallpaperEngine? = null
@@ -168,7 +153,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        // TRIM_MEMORY_UI_HIDDEN (20) & TRIM_MEMORY_BACKGROUND (40) are >= TRIM_MEMORY_RUNNING_LOW (10)
+        // and fire normally whenever the user leaves Settings/Picker for the launcher.
+        // Only trim cached pages on genuine critical/moderate system memory pressure.
+        val isGenuineMemoryPressure = (level == TRIM_MEMORY_RUNNING_CRITICAL) || (level >= TRIM_MEMORY_MODERATE)
+        if (isGenuineMemoryPressure) {
             activeEngine?.trimMemory()
         }
     }
@@ -189,6 +178,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var lastX = 0f
         private var lastY = 0f
         private var manualPageIndex = 0
+        private var lastSwipeDirection = 1 // 1 for forward (right), -1 for backward (left)
         private val swipeThreshold = 150f
         
         private var isSwiping = false
@@ -282,22 +272,44 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var needsNodeUpdate = true
         private var lastRenderedIdx = -1
 
-        private val frameCallback = object : Choreographer.FrameCallback {
+        private var swipeAnimStartTime = 0L
+        private var swipeAnimStartOffset = 0f
+        private var swipeAnimDuration = 400L
+
+        private var isDrawScheduled = false
+        private val vsyncDrawCallback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
+                isDrawScheduled = false
+                if (isPlayingVideo || mediaMode == "VIDEO_ONLY" || isVideo(pageUris[manualPageIndex])) return
+                if (!(visible || isPreview) || !engineScope.isActive) return
+
+                var needsNextFrame = false
                 if (isTransitioning) {
                     animateTransition()
-                    if (isTransitioning) {
-                        Choreographer.getInstance().postFrameCallback(this)
+                    if (isTransitioning) needsNextFrame = true
+                }
+                if (isSwipeAnimating) {
+                    val elapsed = System.currentTimeMillis() - swipeAnimStartTime
+                    val progress = (elapsed.toFloat() / swipeAnimDuration.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                    val eased = interpolator.getInterpolation(progress)
+                    swipeOffset = swipeAnimStartOffset * (1f - eased)
+                    if (progress >= 1f) {
+                        swipeOffset = 0f
+                        isSwipeAnimating = false
+                    } else {
+                        needsNextFrame = true
                     }
+                }
+
+                drawFrame()
+
+                if (needsNextFrame && !isDrawScheduled) {
+                    isDrawScheduled = true
+                    Choreographer.getInstance().postFrameCallback(this)
                 }
             }
         }
-
-        private var isDrawScheduled = false
-        private val drawRunnable = Runnable { 
-            isDrawScheduled = false
-            drawFrame() 
-        }
+        private val loadingRedrawRunnable = Runnable { requestDraw() }
         private val rotationRunnable = Runnable { 
             rotateWallpapers()
         }
@@ -328,14 +340,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             return@withContext
                         }
 
-                        // Extra insurance: Check if we missed a rotation
-                        val currentTime = android.os.SystemClock.elapsedRealtime()
+                        val nowMs = System.currentTimeMillis()
                         val intervalMs = getRotationIntervalMs()
-                        if (currentTime - lastRotationTime >= intervalMs) {
-                            if (!visible) {
-                                hasRotatedWhileIdle = true
-                                Log.d("MW_DEBUG", "[$prefsName] Idle Rotation (One-time) triggered via TimeTick.")
-                            }
+                        if (intervalMs > 0 && nowMs - lastRotationTime >= intervalMs) {
+                            WallpaperLog.d("MW_DEBUG", "[$prefsName] Rotation interval triggered via TimeTick (Visible: $visible).")
                             rotateWallpapers()
                         }
                     }
@@ -416,18 +424,24 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             if (currentFolders.isEmpty()) return // Don't backup empty state
 
             val currentFavs = db.favoriteDao().getAllFavoritesSync(targetName)
-            
+            val currentBlacklist = db.blacklistedDao().getAllBlacklistedSync()
+
             val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
-            val type = com.squareup.moshi.Types.newParameterizedType(List::class.java, gustian.multiwallpaper.data.FavoriteImageEntity::class.java)
-            val adapter = moshi.adapter<List<gustian.multiwallpaper.data.FavoriteImageEntity>>(type)
-            val favJson = adapter.toJson(currentFavs)
+            val favType = com.squareup.moshi.Types.newParameterizedType(List::class.java, gustian.multiwallpaper.data.FavoriteImageEntity::class.java)
+            val favAdapter = moshi.adapter<List<gustian.multiwallpaper.data.FavoriteImageEntity>>(favType)
+            val favJson = favAdapter.toJson(currentFavs)
+
+            val blType = com.squareup.moshi.Types.newParameterizedType(List::class.java, BlacklistedImageEntity::class.java)
+            val blAdapter = moshi.adapter<List<BlacklistedImageEntity>>(blType)
+            val blJson = blAdapter.toJson(currentBlacklist)
 
             val existingBackup = db.presetDao().getAllPresets(targetName).firstOrNull()?.find { it.name == "System_AutoBackup" }
-            
+
             if (existingBackup != null) {
                 db.presetDao().updatePreset(existingBackup.copy(
                     folderUris = currentFolders,
                     favoriteData = favJson,
+                    blacklistData = blJson,
                     createdTime = System.currentTimeMillis()
                 ))
             } else {
@@ -436,6 +450,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     thumbnailUri = null,
                     folderUris = currentFolders,
                     favoriteData = favJson,
+                    blacklistData = blJson,
                     target = targetName
                 ))
             }
@@ -445,13 +460,19 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private suspend fun loadPresetToService(preset: gustian.multiwallpaper.data.PresetEntity) {
             val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
             val db = AppDatabase.getDatabase(applicationContext)
-            
+
             Log.d("MultiWallpaper", "Service loading preset: ${preset.name} (Background)")
-            
+
+            // Preserve existing focal points before wiping scanned_images
+            val existingFocalMap = mutableMapOf<String, Pair<Float, Float>>()
+            db.scannedImageDao().getAllImagesSync(targetName).forEach { e ->
+                if (e.focalX != null && e.focalY != null) existingFocalMap[e.uriString] = e.focalX to e.focalY
+            }
+
             // 1. Clear current Source
             db.folderDao().deleteAllFolders(targetName)
             db.favoriteDao().deleteAllFavorites(targetName)
-            
+
             // 2. Insert new Source from Preset
             val folderEntities = preset.folderUris.map { uri ->
                 val name = try {
@@ -461,23 +482,42 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 gustian.multiwallpaper.data.FolderEntity(uriString = uri, displayName = name, target = targetName)
             }
             db.folderDao().insertFolders(folderEntities)
-            
+
+            val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
+
             // 3. Restore Favorites
             try {
-                val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
                 val type = com.squareup.moshi.Types.newParameterizedType(List::class.java, gustian.multiwallpaper.data.FavoriteImageEntity::class.java)
                 val adapter = moshi.adapter<List<gustian.multiwallpaper.data.FavoriteImageEntity>>(type)
                 val favs = adapter.fromJson(preset.favoriteData)
                 if (favs != null) {
                     val updatedFavs = favs.map { it.copy(target = targetName) }
                     db.favoriteDao().insertFavorites(updatedFavs)
+                    updatedFavs.forEach { fav ->
+                        if (fav.focalX != null && fav.focalY != null && !existingFocalMap.containsKey(fav.uriString)) {
+                            existingFocalMap[fav.uriString] = fav.focalX to fav.focalY
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e("MultiWallpaper", "Error loading favorites", e)
             }
 
-            // 4. DEEP SCAN: We must scan files in background because loadWallpapersForPages 
-            // depends on the 'scanned_images' table being populated!
+            // Merge Blacklist from preset if available (never wipe global blacklist)
+            try {
+                preset.blacklistData?.let { blJson ->
+                    val blType = com.squareup.moshi.Types.newParameterizedType(List::class.java, BlacklistedImageEntity::class.java)
+                    val blAdapter = moshi.adapter<List<BlacklistedImageEntity>>(blType)
+                    val bls = blAdapter.fromJson(blJson)
+                    if (!bls.isNullOrEmpty()) {
+                        db.blacklistedDao().insertBlacklistAll(bls)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("MultiWallpaper", "Error merging blacklist in service", e)
+            }
+
+            // 4. DEEP SCAN: Populate scanned_images for both file:// and SAF content:// folders
             Log.d("MultiWallpaper", "Service performing background scan for preset...")
             val tempImages = mutableListOf<gustian.multiwallpaper.ui.WallpaperImg>()
             val favoriteUris = db.favoriteDao().getAllFavoritesSync(targetName).map { it.uriString }.toSet()
@@ -489,19 +529,72 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     if (uri.scheme == "file") {
                         val file = java.io.File(uri.path ?: "")
                         if (file.exists() && file.isDirectory) scanRecursive(file, tempImages, favoriteUris, blacklistedUris)
+                    } else {
+                        scanSafRecursiveForService(uri, tempImages, favoriteUris, blacklistedUris)
                     }
                 } catch (e: Exception) {}
             }
 
-            db.scannedImageDao().deleteAllImages(targetName)
-            db.scannedImageDao().insertImages(tempImages.map { 
-                gustian.multiwallpaper.data.ScannedImageEntity(it.uriString, it.folderUriString, it.displayName, targetName, isVideo = it.isVideo)
-            })
+            if (tempImages.isNotEmpty() || folderEntities.isEmpty()) {
+                db.scannedImageDao().deleteAllImages(targetName)
+                db.scannedImageDao().insertImages(tempImages.map {
+                    val savedFocal = existingFocalMap[it.uriString]
+                    gustian.multiwallpaper.data.ScannedImageEntity(
+                        uriString = it.uriString,
+                        folderUriString = it.folderUriString,
+                        displayName = it.displayName,
+                        target = targetName,
+                        focalX = savedFocal?.first,
+                        focalY = savedFocal?.second,
+                        isVideo = it.isVideo
+                    )
+                })
+            }
 
             // 5. Force Service to reload the new images and ROTATE IMMEDIATELY
             withContext(Dispatchers.Main) {
                 loadWallpapersForPages()
                 rotateWallpapers()
+            }
+        }
+
+        private fun scanSafRecursiveForService(treeUri: Uri, list: MutableList<gustian.multiwallpaper.ui.WallpaperImg>, favoriteUris: Set<String>, blacklistedUris: Set<String>) {
+            val folderQueue = java.util.ArrayDeque<Uri>()
+            folderQueue.add(treeUri)
+            while (folderQueue.isNotEmpty()) {
+                val currentUri = folderQueue.poll() ?: continue
+                try {
+                    val treeId = if (currentUri == treeUri) android.provider.DocumentsContract.getTreeDocumentId(currentUri)
+                    else android.provider.DocumentsContract.getDocumentId(currentUri)
+                    val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeId)
+                    contentResolver.query(
+                        childrenUri,
+                        arrayOf(
+                            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
+                        ),
+                        null, null, null
+                    )?.use { c ->
+                        while (c.moveToNext()) {
+                            val docId = c.getString(0)
+                            val name = c.getString(1) ?: "Media"
+                            val mimeType = c.getString(2) ?: continue
+                            if (mimeType == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                                folderQueue.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))
+                            } else {
+                                val isImg = mimeType.startsWith("image/")
+                                val isVid = mimeType.startsWith("video/")
+                                if (isImg || isVid) {
+                                    val childUriStr = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
+                                    if (!blacklistedUris.contains(childUriStr)) {
+                                        list.add(gustian.multiwallpaper.ui.WallpaperImg(childUriStr, currentUri.toString(), name, favoriteUris.contains(childUriStr), isVideo = isVid))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
             }
         }
 
@@ -529,6 +622,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var parallaxStrength = 0.5f
         private var shakeEnabled = false
         private var smartCropEnabled = true
+        private var manualFocalX = 0.5f
+        private var manualFocalY = 0.4f
         private var lightModeEnabled = false
         private var aiAdvancedEnabled = false
         private var aiZoomSlack = 1.45f
@@ -677,10 +772,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             val isFirstVideoInit = !isPlayingVideo
             isPlayingVideo = true
             isLoading = false
-            handler.removeCallbacks(drawRunnable)
+            handler.removeCallbacks(loadingRedrawRunnable)
             isDrawScheduled = false
             isTransitioning = false
-            Choreographer.getInstance().removeFrameCallback(frameCallback)
+            isSwipeAnimating = false
+            Choreographer.getInstance().removeFrameCallback(vsyncDrawCallback)
 
             currentVideoUri = videoUriString
             pageUris[manualPageIndex] = videoUriString
@@ -931,11 +1027,14 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         
         private val deadZoneThreshold = 0.2f // Ignore very small tremors
         private var lastSensorDrawTime = 0L
-        private val sensorThrottleMs = 45L // IRIT: Lebih jarang baca sensor (Gak berasa bedanya)
+        private val sensorThrottleMs = 16L // Display-synced parallax cadence
         private var lastShakeTime = 0L
         private var shakeThreshold = 14f // m/s^2 above gravity, now adjustable
         private var lastRotationTime = 0L
+        private var lastWakeUpTime = 0L
         private var hasRotatedWhileIdle = false
+        private var hadIdleRotation = false
+        private var needsOtherPagesRefresh = false
         private var lastPanicRepairTime = 0L
         
         private val bitmapPaint = Paint().apply { isFilterBitmap = true }
@@ -969,7 +1068,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var leftTumbleNode: android.graphics.RenderNode? = null
         private var rightTumbleNode: android.graphics.RenderNode? = null
 
-        private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "last_rotation_time" || key == "total_scanned_count") return@OnSharedPreferenceChangeListener
             updateSettings()
         }
 
@@ -1003,26 +1103,33 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
             val db = AppDatabase.getDatabase(applicationContext)
             val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
-            engineScope.launch {
-                // Keep in-memory history synced with database
-                db.rotationHistoryDao().getAllHistory(targetName).collect { dbHistory ->
+            engineScope.launch(Dispatchers.IO) {
+                // Keep in-memory history synced with database off the main thread
+                db.rotationHistoryDao().getAllHistory(targetName).collectLatest { dbHistory ->
+                    val reversed = dbHistory.reversed()
                     synchronized(recentHistories) {
                         val history = recentHistories.getOrPut(targetName) { LinkedHashSet() }
                         history.clear()
-                        history.addAll(dbHistory.reversed()) // Oldest first for LinkedHashSet FIFO
+                        history.addAll(reversed) // Oldest first for LinkedHashSet FIFO
                     }
                 }
             }
 
             engineScope.launch {
                 val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
+                var hasObservedInitialFolders = false
                 db.folderDao().getAllFolders(targetName).collectLatest {
                     if (it.isNotEmpty()) {
-                        if (isBootPhase && !isPreview) {
-                            // Give other apps (WhatsApp, System, etc.) 8 seconds to finish booting first
-                            delay(8000)
+                        val isInitialEmission = !hasObservedInitialFolders
+                        hasObservedInitialFolders = true
+                        if (isInitialEmission) {
+                            // Never stall 8s or cancel a load that Visibility/Surface already triggered on boot
+                            if (isBootPhase && !isPreview) delay(300)
+                            val alreadyActiveOrFilled = synchronized(bitmapLock) { pageBitmaps.isNotEmpty() } || isLoading || mainLoadJob?.isActive == true
+                            if (alreadyActiveOrFilled) return@collectLatest
                         }
-                        if (!isPlayingVideo && !isTransitioning) {
+                        val alreadyFilled = synchronized(bitmapLock) { pageBitmaps.size >= detectedPages }
+                        if (!isPlayingVideo && !isTransitioning && !(isInitialEmission && alreadyFilled)) {
                             loadWallpapersForPages()
                         }
                     }
@@ -1030,23 +1137,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
             
             prefs.registerOnSharedPreferenceChangeListener(prefsListener)
-
-            val filter = IntentFilter()
-            filter.addAction(Intent.ACTION_TIME_TICK)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(timeTickReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(timeTickReceiver, filter)
-            }
-
-            val reloadFilter = IntentFilter("gustian.multiwallpaper.RELOAD_SCHEDULES")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(scheduleReloadReceiver, reloadFilter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("UnspecifiedRegisterReceiverFlag")
-                registerReceiver(scheduleReloadReceiver, reloadFilter)
-            }
-            
             updateSettings()
             checkSchedules()
 
@@ -1121,6 +1211,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             shakeThreshold = 40.0f - (shakeSensitivity * 32.0f)
 
             smartCropEnabled = prefs.getBoolean("smart_crop_enabled", true)
+            manualFocalX = prefs.getFloat("manual_focal_x", 0.5f)
+            manualFocalY = prefs.getFloat("manual_focal_y", 0.4f)
             lightModeEnabled = prefs.getBoolean("light_mode_enabled", false)
             wallpaperQuality = prefs.getString("wallpaper_quality", "NORMAL") ?: "NORMAL"
             aiAdvancedEnabled = prefs.getBoolean("ai_advanced_enabled", false)
@@ -1237,84 +1329,71 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 needsNodeUpdate = true
                 requestDraw()
             }
-            
+
+            updateSensors()
+        }
+
+        private val motionSensor by lazy {
+            WallpaperMotionSensor(
+                context = applicationContext,
+                onShake = { handler.post { rotateWallpapers() } },
+                onParallaxUpdate = { roll, pitch ->
+                    currentRoll = roll
+                    currentPitch = pitch
+                    needsNodeUpdate = true
+                    if (isPlayingVideo) {
+                        videoParallaxRenderer?.updateOffsets(currentRoll, currentPitch, parallaxStrength)
+                    } else if (!isTransitioning) {
+                        val now = System.currentTimeMillis()
+                        val throttle = if (lightModeEnabled) 100L else sensorThrottleMs
+                        if ((now - lastSensorDrawTime) >= throttle) {
+                            lastSensorDrawTime = now
+                            requestDraw()
+                        }
+                    }
+                }
+            )
+        }
+
+        private fun updateSensors() {
+            motionSensor.updateSettings(
+                shake = shakeEnabled,
+                shakeThresh = shakeThreshold,
+                parallax = parallaxEnabled,
+                smoothing = smoothingFactor,
+                deadZone = deadZoneThreshold
+            )
             if (visible && (parallaxEnabled || shakeEnabled)) {
-                registerSensor()
+                motionSensor.register()
             } else {
-                unregisterSensor()
+                motionSensor.unregister()
             }
         }
 
         private fun registerSensor() {
-            accelerometer?.let {
-                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
-            }
+            motionSensor.register()
         }
 
         private fun unregisterSensor() {
-            sensorManager?.unregisterListener(this)
+            motionSensor.unregister()
         }
 
         override fun onSensorChanged(event: SensorEvent?) {
-            if (!visible || event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
-
-            val x = event.values[0]
-            val y = event.values[1]
-            val z = event.values[2]
-
-            // Shake detection logic
-            if (shakeEnabled) {
-                val acceleration = sqrt(x * x + y * y + z * z) - SensorManager.GRAVITY_EARTH
-                if (acceleration > shakeThreshold) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastShakeTime > 1200) { // 1.2s debounce
-                        lastShakeTime = now
-                        Log.d("MW_DEBUG", "[$prefsName] Shake detected!")
-                        handler.post { rotateWallpapers() }
-                    }
-                }
-            }
-
-            // Mute parallax redraw during transitions, but KEEP updating values
-            // so they don't "jump" when the transition ends.
-            if (!parallaxEnabled) return
-            
-            // Dead-zone check: only update if delta is significant enough
-            val deltaX = x - currentRoll
-            val deltaY = y - currentPitch
-            
-            if (kotlin.math.abs(deltaX) > deadZoneThreshold || kotlin.math.abs(deltaY) > deadZoneThreshold) {
-                currentRoll += smoothingFactor * deltaX
-                currentPitch += smoothingFactor * deltaY
-                
-                // PARALLAX RECOVERY: Force RenderNode update because position changed
-                needsNodeUpdate = true
-                
-                if (isPlayingVideo) {
-                    videoParallaxRenderer?.updateOffsets(currentRoll, currentPitch, parallaxStrength)
-                } else if (!isTransitioning) {
-                    val now = System.currentTimeMillis()
-                    val throttle = if (lightModeEnabled) 100L else sensorThrottleMs
-                    if ((now - lastSensorDrawTime) >= throttle) {
-                        lastSensorDrawTime = now
-                        requestDraw()
-                    }
-                }
-            }
+            motionSensor.onSensorChanged(event)
         }
 
         private fun requestDraw() {
             if (isPlayingVideo || mediaMode == "VIDEO_ONLY" || isVideo(pageUris[manualPageIndex])) return
             if ((visible || isPreview) && !isDrawScheduled && engineScope.isActive) {
                 isDrawScheduled = true
-                handler.post(drawRunnable)
+                Choreographer.getInstance().postFrameCallback(vsyncDrawCallback)
             }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
         fun trimMemory() {
-            // Under memory pressure, release non-visible bitmaps
+            // Under genuine memory pressure, release non-visible bitmaps and mark pages for reload
             engineScope.launch(Dispatchers.Main) {
                 synchronized(bitmapLock) {
                     preloadedBitmap?.recycle()
@@ -1322,8 +1401,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     preloadedUri = null
                     preloadedFocalPoint = null
                     
-                    // If we're not currently visible, we can even release current bitmaps
-                    // to be re-decoded when user returns to home.
                     val activeIdx = manualPageIndex
                     val toRecycle = pageBitmaps.filterKeys { it != activeIdx }
                     toRecycle.forEach { (k, b) ->
@@ -1332,6 +1409,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         pageUris.remove(k)
                         pageFocalPoints.remove(k)
                         pageScrollOffsets.remove(k)
+                    }
+                    if (detectedPages > 1) {
+                        needsOtherPagesRefresh = true
                     }
                     Log.d("MultiWallpaper", "Trimming memory: Retained active page $activeIdx, cleared other cached pages")
                 }
@@ -1351,8 +1431,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             unregisterEngine(this)
             if (activeEngine == this) activeEngine = null
             engineScope.cancel()
-            handler.removeCallbacks(drawRunnable)
+            handler.removeCallbacks(loadingRedrawRunnable)
             handler.removeCallbacks(rotationRunnable)
+            Choreographer.getInstance().removeFrameCallback(vsyncDrawCallback)
             val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
             prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
             unregisterSensor()
@@ -1379,6 +1460,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     lastX = event.x
                     lastY = event.y
                     isSwiping = true
+                    isSwipeAnimating = false
                     swipeAnimJob?.cancel()
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
@@ -1444,6 +1526,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             switchToVideoPage(targetIdx)
                         } else if (isStaticLauncher && shouldRotate && detectedPages > 1) {
                             val isPrev = deltaX > 0
+                            lastSwipeDirection = if (isPrev) -1 else 1
                             if (isPrev) {
                                 manualPageIndex = (manualPageIndex - 1 + detectedPages) % detectedPages
                                 swipeOffset = -1f + swipeOffset
@@ -1462,8 +1545,28 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             
                             needsNodeUpdate = true
                             animateSwipeCompletion()
-                            // IMMEDIATE PRIORITY REPAIR: Force check for the new page and its neighbors
-                            engineScope.launch { repairGaps(manualPageIndex, checkOnlyNeighbors = true) }
+                            // Only spawn neighbor gap repair when current page or immediate +/-1 neighbors actually have a gap
+                            val hasNeighborGap = synchronized(bitmapLock) {
+                                val prevP = (manualPageIndex - 1 + detectedPages) % detectedPages
+                                val nextP = (manualPageIndex + 1) % detectedPages
+                                listOf(manualPageIndex, prevP, nextP).any { idx ->
+                                    val b = pageBitmaps[idx]
+                                    b == null || b.isRecycled
+                                }
+                            }
+                            if (hasNeighborGap) {
+                                engineScope.launch { repairGaps(manualPageIndex, checkOnlyNeighbors = true) }
+                            }
+                            if (smartCropEnabled) {
+                                val nextInDir = (manualPageIndex + lastSwipeDirection + detectedPages) % detectedPages
+                                listOf(manualPageIndex, nextInDir).forEach { targetP ->
+                                    val bmp = synchronized(bitmapLock) { if (pageFocalPoints[targetP] == null) pageBitmaps[targetP] else null }
+                                    val uriStr = synchronized(bitmapLock) { pageUris[targetP] }
+                                    if (bmp != null && !bmp.isRecycled && !uriStr.isNullOrBlank() && uriStr != "Loading...") {
+                                        scheduleAsyncFocalDetection(targetP, bmp, uriStr, delayMs = 0L)
+                                    }
+                                }
+                            }
                         } else {
                             // CANCEL SWIPE: Balikkan ke posisi awal jika syarat tidak terpenuhi
                             animateSwipeCancel()
@@ -1478,56 +1581,28 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
         private fun animateSwipeCancel() {
             swipeAnimJob?.cancel()
-            swipeAnimJob = engineScope.launch {
-                isSwipeAnimating = true
-                val startOffset = swipeOffset
-                
-                // Map fadeSpeed to duration (matching rotateWallpapers logic)
-                val duration = (1300L - (fadeSpeed * 21L)).coerceIn(250L, 1200L) / 2L // Half duration for cancel
-                val startTime = System.currentTimeMillis()
-                
-                while (System.currentTimeMillis() - startTime < duration) {
-                    val elapsed = System.currentTimeMillis() - startTime
-                    val progress = interpolator.getInterpolation(elapsed.toFloat() / duration)
-                    swipeOffset = startOffset * (1f - progress)
-                    requestDraw()
-                    delay(16)
-                }
-                swipeOffset = 0f
-                isSwipeAnimating = false
-                requestDraw()
-            }
+            swipeAnimStartOffset = swipeOffset
+            swipeAnimDuration = (1300L - (fadeSpeed * 21L)).coerceIn(250L, 1200L) / 2L
+            swipeAnimStartTime = System.currentTimeMillis()
+            isSwipeAnimating = true
+            requestDraw()
         }
 
         private fun animateSwipeCompletion() {
             swipeAnimJob?.cancel()
-            swipeAnimJob = engineScope.launch {
-                isSwipeAnimating = true
-                val startOffset = swipeOffset
-                
-                // Map fadeSpeed to duration (matching rotateWallpapers logic)
-                val duration = (1300L - (fadeSpeed * 21L)).coerceIn(250L, 1200L)
-                val startTime = System.currentTimeMillis()
-                
-                while (System.currentTimeMillis() - startTime < duration) {
-                    val elapsed = System.currentTimeMillis() - startTime
-                    val progress = interpolator.getInterpolation(elapsed.toFloat() / duration)
-                    
-                    // Smoothly return to 0 (which now represents the new manualPageIndex)
-                    swipeOffset = startOffset * (1f - progress)
-                    requestDraw()
-                    delay(16) // ~60fps
-                }
-                
-                swipeOffset = 0f
-                isSwipeAnimating = false
-                requestDraw()
-            }
+            swipeAnimStartOffset = swipeOffset
+            swipeAnimDuration = (1300L - (fadeSpeed * 21L)).coerceIn(250L, 1200L)
+            swipeAnimStartTime = System.currentTimeMillis()
+            isSwipeAnimating = true
+            requestDraw()
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             this.visible = visible
             if (visible || isPreview) {
+                if (visible && !isPreview) {
+                    lastWakeUpTime = System.currentTimeMillis()
+                }
                 if (isPlayingVideo && isServiceEnabled) {
                     videoParallaxRenderer?.resume()
                     exoPlayer?.let { player ->
@@ -1561,7 +1636,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     }
                 }
 
-                // 3. FORCE RELOAD:
+                // 3. FORCE RELOAD CHECK
                 val currentSize = synchronized(bitmapLock) { pageBitmaps.size }
                 val hasGaps = synchronized(bitmapLock) { 
                     (0 until detectedPages).any { 
@@ -1572,18 +1647,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 
                 Log.d("MW_DEBUG", "[$prefsName] Visibility ON: Size=$currentSize, Det=$detectedPages, Gaps=$hasGaps")
 
-                if ((currentSize < detectedPages || hasGaps) && !isLoading && !isPlayingVideo && mediaMode != "VIDEO_ONLY") {
-                    if (currentSize == 0) {
-                        Log.i("MW_DEBUG", "[$prefsName] Anti-1-Page: Critical gap detected (Size 0). Forcing full reload.")
-                        loadWallpapersForPages()
-                    } else {
-                        Log.i("MW_DEBUG", "[$prefsName] Visibility Recovery: Repairing $currentSize/$detectedPages pages.")
-                        // Cancel stale repair job to ensure fresh start
-                        repairGapsJob?.cancel() 
-                        engineScope.launch { repairGaps(manualPageIndex) }
-                    }
-                }
-
                 // 4. CATCH-UP LOGIC: Sinkronisasi Jam Dinding (Wall Clock Sync)
                 val nowMs = System.currentTimeMillis()
                 val calendar = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
@@ -1592,29 +1655,59 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                      calendar.get(java.util.Calendar.SECOND)
                 
                 val intervalSeconds = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getFloat("interval_seconds", 60f).toLong()
+                var didRotateOnWake = false
                 
-                if (intervalSeconds > 0) {
-                    // Kapan seharusnya rotasi TERAKHIR terjadi berdasarkan jam dinding?
+                if (!isPreview && intervalSeconds > 0) {
+                    val intervalMs = intervalSeconds * 1000L
                     val lastScheduledSeconds = (currentSeconds / intervalSeconds) * intervalSeconds
-                    
-                    // Konversi waktu rotasi terakhir aplikasi ke detik dalam hari
+                    val currentSlot = currentSeconds / intervalSeconds
                     val lastRotCal = java.util.Calendar.getInstance().apply { timeInMillis = lastRotationTime }
                     val lastRotSeconds = (lastRotCal.get(java.util.Calendar.HOUR_OF_DAY) * 3600) +
                                          (lastRotCal.get(java.util.Calendar.MINUTE) * 60) +
                                          lastRotCal.get(java.util.Calendar.SECOND)
+                    val lastRotSlot = lastRotSeconds / intervalSeconds
+                    val sameDay = calendar.get(java.util.Calendar.YEAR) == lastRotCal.get(java.util.Calendar.YEAR) &&
+                                  calendar.get(java.util.Calendar.DAY_OF_YEAR) == lastRotCal.get(java.util.Calendar.DAY_OF_YEAR)
 
-                    // Jika kita sudah melewati jadwal seharusnya, atau ganti hari (lastRotSeconds > currentSeconds)
-                    val isMissed = currentSeconds >= lastScheduledSeconds && (lastRotationTime < nowMs - (intervalSeconds * 500L))
-                    val isNewDay = lastRotationTime < nowMs - 86400000L // Lebih dari 24 jam
+                    val isIntervalElapsed = (nowMs - lastRotationTime >= intervalMs)
+                    val isClockSlotMissed = (!sameDay || currentSlot > lastRotSlot) && (nowMs - lastRotationTime >= (intervalSeconds * 500L))
+                    val isNewDay = lastRotationTime < nowMs - 86400000L
 
                     val nowTimeStr = String.format("%02d:%02d:%02d", (currentSeconds/3600)%24, (currentSeconds/60)%60, currentSeconds%60)
                     val schedTimeStr = String.format("%02d:%02d:%02d", (lastScheduledSeconds/3600)%24, (lastScheduledSeconds/60)%60, lastScheduledSeconds%60)
                     
-                    Log.d("MW_DEBUG", "[$prefsName] Wake Check: Now [$nowTimeStr] | Last Sched [$schedTimeStr] | Interval [${intervalSeconds}s]")
+                    WallpaperLog.d("MW_DEBUG", "[$prefsName] Wake Check: Now [$nowTimeStr] | Last Sched [$schedTimeStr] | Interval [${intervalSeconds}s] | Elapsed: $isIntervalElapsed | SlotMissed: $isClockSlotMissed")
 
-                    if (isMissed || isNewDay || lastRotationTime <= 0) {
-                        Log.i("MW_DEBUG", "[$prefsName] Clock Sync Catch-up: Missed schedule detected. Rotating now.")
+                    if (isIntervalElapsed || isClockSlotMissed || isNewDay || lastRotationTime <= 0) {
+                        WallpaperLog.i("MW_DEBUG", "[$prefsName] Clock Sync Catch-up: Missed schedule detected. Rotating now.")
+                        didRotateOnWake = true
+                        hadIdleRotation = false
                         rotateWallpapers()
+                    }
+                }
+
+                // 5. STAGGERED WAKE-UP REFRESH / GAP REPAIR (grace delay so OS unlock animation stays 60fps)
+                if (!didRotateOnWake && (hadIdleRotation || needsOtherPagesRefresh) && detectedPages > 1 && !isPlayingVideo && mediaMode != "VIDEO_ONLY") {
+                    hadIdleRotation = false
+                    WallpaperLog.i("MW_DEBUG", "[$prefsName] Screen ON with pending page refresh: Scheduling staggered refresh.")
+                    if (currentSize == 0 && !isLoading) {
+                        loadWallpapersForPages()
+                    } else {
+                        refreshOtherPages(initialDelayMs = 750L)
+                    }
+                } else if (!didRotateOnWake && (currentSize < detectedPages || hasGaps) && !isLoading && !isPlayingVideo && mediaMode != "VIDEO_ONLY") {
+                    if (currentSize == 0) {
+                        WallpaperLog.i("MW_DEBUG", "[$prefsName] Anti-1-Page: Critical gap detected (Size 0). Forcing full reload.")
+                        loadWallpapersForPages()
+                    } else {
+                        WallpaperLog.i("MW_DEBUG", "[$prefsName] Visibility Recovery: Scheduling staggered repair $currentSize/$detectedPages pages.")
+                        repairGapsJob?.cancel()
+                        repairGapsJob = engineScope.launch {
+                            delay(750L)
+                            if (isActive && visible) {
+                                repairGaps(manualPageIndex)
+                            }
+                        }
                     }
                 }
 
@@ -1622,28 +1715,32 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 scheduleRotation()
                 requestDraw()
             } else {
-                // EXTREME BATTERY SAVING: Layar Mati = Stop Total
+                // EXTREME BATTERY SAVING: Layar Mati = Stop Total background page/repair work
                 if (isPlayingVideo) {
                     videoParallaxRenderer?.pause()
                     exoPlayer?.pause()
                 }
                 
-                // Batalkan semua job aktif kecuali jika kita sedang di tengah rotasi idle pertama
+                // Always stop background page refresh & gap repairs when screen is off / engine hidden
+                // (prevents Lock engine background jobs from competing with Home engine on unlock)
+                backgroundRefreshJob?.cancel()
+                repairGapsJob?.cancel()
+                preloadJob?.cancel()
                 if (hasRotatedWhileIdle) {
                     Log.d("MW_DEBUG", "[$prefsName] Visibility OFF: All background work STOPPED (Idle rotation done).")
                     mainLoadJob?.cancel()
-                    backgroundRefreshJob?.cancel()
-                    preloadJob?.cancel()
                     rotationJob?.cancel()
                 } else {
-                    Log.d("MW_DEBUG", "[$prefsName] Visibility OFF: Background work throttled, waiting for idle rotation.")
+                    Log.d("MW_DEBUG", "[$prefsName] Visibility OFF: Background refresh cancelled, idle rotation armed.")
                 }
                 
-                handler.removeCallbacks(drawRunnable)
+                handler.removeCallbacks(loadingRedrawRunnable)
                 handler.removeCallbacks(rotationRunnable)
+                Choreographer.getInstance().removeFrameCallback(vsyncDrawCallback)
                 
                 isDrawScheduled = false
                 isTransitioning = false
+                isSwipeAnimating = false
                 
                 // JANGAN recycle nextBitmap dan preloadedBitmap di sini!
                 // Kita butuh mereka untuk rotasi idle pertama atau untuk "Fresh Start" saat layar nyala.
@@ -1675,8 +1772,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         val targetIndex = (validXOffset / effectiveStep).roundToInt()
                         val clampedIndex = targetIndex.coerceIn(0, detectedPages - 1)
                         if (manualPageIndex != clampedIndex) {
+                            lastSwipeDirection = if (clampedIndex >= manualPageIndex) 1 else -1
                             if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
-                                Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE VIDEO (Static) -> Page $clampedIndex.")
+                                WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE VIDEO (Static) -> Page $clampedIndex." }
                                 switchToVideoPage(clampedIndex)
                             } else {
                                 manualPageIndex = clampedIndex
@@ -1684,7 +1782,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 val currentScroll = pageScrollOffsets[manualPageIndex]
                                 val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
                                 val imgName = currentUri.substringAfterLast("/")
-                                Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName")
+                                WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName" }
                             }
                         }
                     }
@@ -1699,7 +1797,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
             if (validXStep <= 0f) {
                 if (detectedPages != 20) {
-                    Log.w("MW_DEBUG", "[$prefsName] Anti-1-Page: Launcher reported static (0), but we suspect 20 pages. Delaying decision...")
+                    WallpaperLog.w("MW_DEBUG", "[$prefsName] Anti-1-Page: Launcher reported static (0), but we suspect 20 pages. Delaying decision...")
                     detectedPages = 20
                     loadWallpapersForPages()
                 }
@@ -1707,7 +1805,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             } else {
                 val newDetectedPages = (1f / validXStep).roundToInt() + 1
                 if (newDetectedPages != detectedPages && newDetectedPages in 1..50) {
-                    Log.i("MW_DEBUG", "[$prefsName] Page Detection: Launcher changed from $detectedPages to $newDetectedPages pages. Debouncing...")
+                    WallpaperLog.i("MW_DEBUG") { "[$prefsName] Page Detection: Launcher changed from $detectedPages to $newDetectedPages pages. Debouncing..." }
                     detectedPages = newDetectedPages
                     handler.removeCallbacks(reloadRunnable)
                     handler.postDelayed(reloadRunnable, 500)
@@ -1727,8 +1825,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     val targetIndex = (validXOffset / effectiveStep).roundToInt()
                     val clampedIndex = targetIndex.coerceIn(0, detectedPages - 1)
                     if (manualPageIndex != clampedIndex) {
+                        lastSwipeDirection = if (clampedIndex >= manualPageIndex) 1 else -1
                         if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
-                            Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE VIDEO (Auto) -> Page $clampedIndex.")
+                            WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE VIDEO (Auto) -> Page $clampedIndex." }
                             switchToVideoPage(clampedIndex)
                         } else {
                             manualPageIndex = clampedIndex
@@ -1736,7 +1835,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             val currentScroll = pageScrollOffsets[manualPageIndex]
                             val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
                             val imgName = currentUri.substringAfterLast("/")
-                            Log.i("MW_DEBUG", "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName")
+                            WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName" }
                             requestDraw()
                         }
                     }
@@ -1915,7 +2014,78 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             handler.postDelayed(rotationRunnable, delayMs)
         }
 
-        private suspend fun getNextWallpaperUriBatch(count: Int = 1, overrideTarget: String? = null): List<String> {
+        private suspend fun fetchBalancedRandomUris(
+            db: AppDatabase,
+            targetName: String,
+            count: Int,
+            useFavorites: Boolean,
+            mediaMode: String
+        ): List<String> = withContext(Dispatchers.IO) {
+            if (count <= 0) return@withContext emptyList()
+            val folders = if (useFavorites) {
+                db.favoriteDao().getDistinctFavoriteFolders(targetName)
+            } else {
+                db.scannedImageDao().getDistinctFolders(targetName)
+            }.shuffled()
+
+            if (folders.isEmpty()) return@withContext emptyList()
+
+            val result = ArrayList<String>(count)
+            val seen = HashSet<String>(count * 2)
+            // Sample across shuffled folders using composite (target, folderUriString) index instead of sorting 70k+ rows via ROW_NUMBER()
+            if (folders.size >= count) {
+                for (folder in folders) {
+                    if (result.size >= count) break
+                    val picks = if (useFavorites) {
+                        db.favoriteDao().getRandomFavoriteUrisFromFolderExcludingHistory(targetName, folder, 1, mediaMode)
+                    } else {
+                        db.scannedImageDao().getRandomUrisFromFolderExcludingHistory(targetName, folder, 1, mediaMode)
+                    }
+                    for (uri in picks) {
+                        if (seen.add(uri)) result.add(uri)
+                    }
+                }
+            } else {
+                val perFolder = ((count + folders.size - 1) / folders.size).coerceAtLeast(1)
+                val perFolderQueues = folders.map { folder ->
+                    val picks = if (useFavorites) {
+                        db.favoriteDao().getRandomFavoriteUrisFromFolderExcludingHistory(targetName, folder, perFolder, mediaMode)
+                    } else {
+                        db.scannedImageDao().getRandomUrisFromFolderExcludingHistory(targetName, folder, perFolder, mediaMode)
+                    }
+                    ArrayDeque(picks)
+                }
+                var progress = true
+                while (result.size < count && progress) {
+                    progress = false
+                    for (q in perFolderQueues) {
+                        if (result.size >= count) break
+                        val next = q.removeFirstOrNull()
+                        if (next != null) {
+                            progress = true
+                            if (seen.add(next)) result.add(next)
+                        }
+                    }
+                }
+            }
+
+            if (result.size < count) {
+                val needed = count - result.size
+                val fetchLimit = (needed + seen.size).coerceAtLeast(count)
+                val extra = if (useFavorites) {
+                    db.favoriteDao().getRandomFavoriteUrisExcludingHistory(targetName, fetchLimit, mediaMode)
+                } else {
+                    db.scannedImageDao().getRandomUrisExcludingHistory(targetName, fetchLimit, mediaMode)
+                }
+                for (uri in extra) {
+                    if (result.size >= count) break
+                    if (seen.add(uri)) result.add(uri)
+                }
+            }
+            result
+        }
+
+        private suspend fun getNextWallpaperUriBatch(count: Int = 1, overrideTarget: String? = null, knownTotal: Int? = null): List<String> {
             val db = AppDatabase.getDatabase(applicationContext)
             val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
             val useFavorites = prefs.getBoolean("use_favorites_only", false)
@@ -1923,14 +2093,18 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             val targetName = overrideTarget ?: (if (prefsName.contains("lock")) "LOCK" else "HOME")
             val currentMediaMode = prefs.getString("media_mode", "PHOTO_ONLY") ?: "PHOTO_ONLY"
 
-            // 1. Check History Exhaustion
-            val totalImages = if (useFavorites) db.favoriteDao().getFavoriteCount(targetName, currentMediaMode) else db.scannedImageDao().getImageCount(targetName, currentMediaMode)
+            // 1. Check History Exhaustion using bounded count + instant LIMIT 1 query (avoids 70k-row COUNT(*) scan)
+            val checkCap = (count + 1).coerceAtLeast(50)
+            val totalImages = knownTotal ?: withContext(Dispatchers.IO) {
+                if (useFavorites) db.favoriteDao().getBoundedFavoriteCount(targetName, currentMediaMode, checkCap)
+                else db.scannedImageDao().getBoundedImageCount(targetName, currentMediaMode, checkCap)
+            }
             
             val hasAvailableImages = withContext(Dispatchers.IO) {
                 if (useFavorites) {
-                    db.favoriteDao().getRandomFavoriteUrisExcludingHistory(targetName, 1, currentMediaMode).isNotEmpty()
+                    db.favoriteDao().hasAvailableFavorite(targetName, currentMediaMode) != null
                 } else {
-                    db.scannedImageDao().getRandomUrisExcludingHistory(targetName, 1, currentMediaMode).isNotEmpty()
+                    db.scannedImageDao().hasAvailableImage(targetName, currentMediaMode) != null
                 }
             }
             
@@ -1944,23 +2118,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
             try {
                 if (sortOrder == "RANDOM") {
-                    withContext(Dispatchers.IO) {
-                        // OPTIMIZED BALANCED RANDOM: 1 Query to get everything adil
-                        val batch = if (useFavorites) {
-                            db.favoriteDao().getBalancedRandomFavorites(targetName, count, currentMediaMode).map { it.uriString }
-                        } else {
-                            db.scannedImageDao().getBalancedRandomUris(targetName, count, currentMediaMode).map { it.uriString }
-                        }
-                        finalUris.addAll(batch)
-                        
-                        // Fallback if CTE didn't fill the count (e.g. history exhaustion)
-                        if (finalUris.size < count) {
-                            val needed = count - finalUris.size
-                            val extra = if (useFavorites) db.favoriteDao().getRandomFavoriteUrisExcludingHistory(targetName, needed, currentMediaMode)
-                                        else db.scannedImageDao().getRandomUrisExcludingHistory(targetName, needed, currentMediaMode)
-                            finalUris.addAll(extra)
-                        }
-                    }
+                    finalUris.addAll(fetchBalancedRandomUris(db, targetName, count, useFavorites, currentMediaMode))
                 } else {
                     val ordered = if (useFavorites)
                         db.favoriteDao().getOrderedFavoriteUrisExcludingHistory(targetName, count, currentMediaMode)
@@ -1968,6 +2126,41 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         db.scannedImageDao().getOrderedUrisExcludingHistory(targetName, count, currentMediaMode)
                     
                     finalUris.addAll(ordered)
+                }
+
+                // If rotation_history was almost exhausted (e.g. only 1-2 images remained for an 8-20 page batch),
+                // wrap the cycle cleanly so all pages receive unique candidates without empty gaps.
+                if (finalUris.size < count && totalImages > finalUris.size) {
+                    Log.d("MultiWallpaper", "Batch partial exhaustion for $targetName (${finalUris.size}/$count), resetting history to top up batch")
+                    db.rotationHistoryDao().clearHistory(targetName)
+                    synchronized(recentHistories) { recentHistories[targetName]?.clear() }
+                    val topUpCount = count - finalUris.size
+                    val extraBatch = if (sortOrder == "RANDOM") {
+                        fetchBalancedRandomUris(db, targetName, count, useFavorites, currentMediaMode)
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            if (useFavorites) {
+                                db.favoriteDao().getOrderedFavoriteUrisExcludingHistory(targetName, count, currentMediaMode)
+                            } else {
+                                db.scannedImageDao().getOrderedUrisExcludingHistory(targetName, count, currentMediaMode)
+                            }
+                        }
+                    }
+                    val existingSet = finalUris.toMutableSet()
+                    for (cand in extraBatch) {
+                        if (finalUris.size >= count) break
+                        if (existingSet.add(cand)) finalUris.add(cand)
+                    }
+                    if (finalUris.size < count && topUpCount > 0) {
+                        val fallbackRandom = withContext(Dispatchers.IO) {
+                            if (useFavorites) db.favoriteDao().getRandomFavoriteUrisExcludingHistory(targetName, count, currentMediaMode)
+                            else db.scannedImageDao().getRandomUrisExcludingHistory(targetName, count, currentMediaMode)
+                        }
+                        for (cand in fallbackRandom) {
+                            if (finalUris.size >= count) break
+                            if (existingSet.add(cand)) finalUris.add(cand)
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e("MultiWallpaper", "Rotation fetch error", e)
@@ -1991,22 +2184,23 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             if (!isServiceEnabled) return
 
             synchronized(bitmapLock) {
-                if (isTransitioning) return // Avoid overlapping transitions
+                if (isTransitioning || rotationJob?.isActive == true) return // Avoid overlapping/double-shake transitions
 
-                val now = System.currentTimeMillis()
-                lastRotationTime = now
-                getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putLong("last_rotation_time", now).apply()
-
-                // Jika rotasi terpancing saat layar mati, tandai agar rotasi berikutnya di-skip
+                // SMART IDLE LOGIC: Jika layar mati dan sudah rotasi 1x, batalkan rotasi selanjutnya sampai layar nyala
                 if (!visible) {
                     if (hasRotatedWhileIdle) {
-                        return // Safety veto
+                        return // Safety veto: sudah rotasi 1x saat layar mati, tahan sampai layar nyala
                     }
                     hasRotatedWhileIdle = true
+                    hadIdleRotation = true
                     Log.d("MW_DEBUG", "[$prefsName] Idle Rotation triggered. Future redundant work suspended until Screen On.")
                 } else {
                     hasRotatedWhileIdle = false
                 }
+
+                val now = System.currentTimeMillis()
+                lastRotationTime = now
+                getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putLong("last_rotation_time", now).apply()
                 
                 needsNodeUpdate = true
 
@@ -2038,35 +2232,18 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     
                     Log.d("MW_DEBUG", "[$prefsName] Rotation Triggered (${transitionType.uppercase()}). Target Index: $manualPageIndex")
                     
-                    // BRUTAL CLEAR: Recycle everything EXCEPT current active page (and pano neighbors)
-                    // This ensures no old "ghost" images are seen if user swipes during/after transition
-                    val currentIdx = manualPageIndex
-                    val protectedSet = mutableSetOf<Int>()
-                    val currentBmp = pageBitmaps[currentIdx]
-                    if (currentBmp != null) {
-                        protectedSet.add(currentIdx)
-                        // Protect pano neighbors that share the same bitmap
-                        for (i in 1 until maxPanoramicSpan) {
-                            val p = (currentIdx + i) % detectedPages
-                            if (pageBitmaps[p] == currentBmp) protectedSet.add(p) else break
-                        }
-                    }
-                    
-                    pageBitmaps.forEach { (idx, b) -> if (!protectedSet.contains(idx)) b.recycle() }
-                    val keysToRemove = pageBitmaps.keys.filter { !protectedSet.contains(it) }
-                    keysToRemove.forEach { k ->
-                        pageBitmaps.remove(k)
-                        pageUris.remove(k)
-                        pageFocalPoints.remove(k)
-                        pageScrollOffsets.remove(k)
-                    }
-                    
-                    isLoading = true // Show spinner on other pages
-                    requestDraw()
+                    // ROLLING UPDATE: Keep existing pages in memory so side pages never show black screens or spinners.
+                    // Pages are updated in-place via refreshOtherPages() after the active page transition starts.
 
                     if (preloadedBitmap != null) {
                         if (isPlayingVideo) {
                             stopVideoWallpaper()
+                        }
+                        val targetUri = preloadedUri ?: ""
+                        if (targetUri.isNotEmpty()) {
+                            engineScope.launch(Dispatchers.IO) {
+                                addToHistory(targetUri)
+                            }
                         }
                         if (visible) {
                             nextBitmap?.recycle()
@@ -2074,7 +2251,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             nextFocalPoint = preloadedFocalPoint
                             nextScrollOffset = preloadedScrollOffset
                             nextSpan = preloadedSpan
-                            pageUris[manualPageIndex] = preloadedUri ?: ""
+                            pageUris[manualPageIndex] = targetUri
                             
                             preloadedBitmap = null
                             preloadedUri = null
@@ -2082,20 +2259,24 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             preloadedScrollOffset = null
                             preloadedSpan = 1
                             
+                            needsOtherPagesRefresh = detectedPages > 1
                             startTransition()
+                            preloadNextWallpaper()
+                            val wakeElapsed = if (isPreview) Long.MAX_VALUE else (System.currentTimeMillis() - lastWakeUpTime)
+                            refreshOtherPages(initialDelayMs = maxOf(if (wakeElapsed < 600L) 350L else 0L, transitionDuration))
                         } else {
                             val old = pageBitmaps[manualPageIndex]
                             pageBitmaps[manualPageIndex] = preloadedBitmap!!
                             pageFocalPoints[manualPageIndex] = preloadedFocalPoint
                             pageScrollOffsets[manualPageIndex] = preloadedScrollOffset
-                            pageUris[manualPageIndex] = preloadedUri ?: ""
+                            pageUris[manualPageIndex] = targetUri
                             
                             // If it's a panorama, apply to adjacent pages immediately
                             if (preloadedSpan > 1) {
                                 for (i in 0 until preloadedSpan) {
                                     val targetP = (manualPageIndex + i) % detectedPages
                                     pageBitmaps[targetP] = preloadedBitmap!!
-                                    pageUris[targetP] = preloadedUri ?: ""
+                                    pageUris[targetP] = targetUri
                                     pageScrollOffsets[targetP] = i.toFloat() / (preloadedSpan - 1).toFloat()
                                     pageFocalPoints[targetP] = null
                                 }
@@ -2109,22 +2290,18 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             preloadedScrollOffset = null
                             preloadedSpan = 1
 
+                            needsOtherPagesRefresh = detectedPages > 1
                             scheduleRotation()
                             preloadNextWallpaper()
+                            refreshImmediateNeighbors()
                         }
                     } else {
-                        // INSTANT START: Trigger job to fetch next bitmap
-                        if (visible) {
-                            startTransition()
-                        }
+                        // Fetch next bitmap and focal point with 100% exclusive CPU priority
                         startRotationTransition()
                     }
-                    if (visible) {
-                        refreshOtherPages()
-                    } else {
-                        // SCREEN OFF: Don't refresh other pages! 
-                        // Just ensure the current page is swapped (handled above or via startRotationTransition)
-                        isLoading = false 
+                    if (!visible) {
+                        // SCREEN OFF: Don't refresh other pages!
+                        isLoading = false
                     }
                 } else {
                     // FORCE RELOAD atau SCREEN OFF (Instant Mode)
@@ -2133,12 +2310,19 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
         }
 
-        private fun refreshOtherPages() {
+        private fun refreshOtherPages(initialDelayMs: Long = 0L) {
             backgroundRefreshJob?.cancel()
             backgroundRefreshJob = engineScope.launch(Dispatchers.IO) {
+                if (initialDelayMs > 0L) {
+                    delay(initialDelayMs)
+                    if (!isActive || !visible) return@launch
+                }
                 if (detectedPages <= 1) return@launch
                 
-                val candidates = getNextWallpaperUriBatch(detectedPages * 2).toMutableList()
+                val rawCandidates = getNextWallpaperUriBatch(detectedPages * 2)
+                val displayedUris = synchronized(bitmapLock) { pageUris.values.filter { it.isNotBlank() && it != "Loading..." }.toSet() }
+                val filteredCandidates = rawCandidates.filter { !displayedUris.contains(it) }.toMutableList()
+                val candidates = if (filteredCandidates.isNotEmpty()) filteredCandidates else rawCandidates.toMutableList()
                 if (candidates.isEmpty()) return@launch
                 
                 // CRITICAL: We must skip pages that are part of the current active panoramic span
@@ -2165,41 +2349,64 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     }
                 }
 
-                // LINEAR CLOCKWISE FILL: Start filling from the active page onwards.
-                // This prevents fragmentation and maximizing panoramic fits.
+                // PRIORITY-RADIAL & DIRECTIONAL QUEUE:
+                // Prioritize nearest neighbors (+1 and -1) first, biased towards user swipe direction.
                 val fillOrder = mutableListOf<Int>()
+                val (stepForward, stepBackward) = if (lastSwipeDirection < 0) {
+                    Pair(-1, 1)
+                } else {
+                    Pair(1, -1)
+                }
+                val added = mutableSetOf<Int>()
+                val maxDistance = (detectedPages / 2).coerceAtLeast(1)
+                for (d in 1..maxDistance) {
+                    val fwd = (startIdx + (d * stepForward) + (detectedPages * d)) % detectedPages
+                    if (!protectedIndices.contains(fwd) && added.add(fwd)) {
+                        fillOrder.add(fwd)
+                    }
+                    val bwd = (startIdx + (d * stepBackward) + (detectedPages * d)) % detectedPages
+                    if (!protectedIndices.contains(bwd) && added.add(bwd)) {
+                        fillOrder.add(bwd)
+                    }
+                }
                 for (i in 0 until detectedPages) {
                     val p = (startIdx + i) % detectedPages
-                    if (!protectedIndices.contains(p)) {
+                    if (!protectedIndices.contains(p) && added.add(p)) {
                         fillOrder.add(p)
                     }
                 }
 
-                        // --- CONSOLIDATED 3-LAYER LOADING (Instant + Consistent) ---
-                        // We process pages in priority order, handling Thumbnail then HQ for the SAME URI
-                        if (panoramicScrollEnabled && !prefsName.contains("lock")) {
-                            Log.d("MW_DEBUG", "[$prefsName] refreshOtherPages: Starting UNIFIED Pano fill...")
-                            var i = 0
-                            while (i < fillOrder.size && isActive && visible) {
-                                val p = fillOrder[i]
-                                if (synchronized(bitmapLock) { protectedIndices.contains(p) }) { i++; continue }
+                // --- CONSOLIDATED 3-LAYER LOADING (Instant + Consistent) ---
+                // We process pages in priority order, handling Thumbnail then HQ for the SAME URI
+                if (panoramicScrollEnabled && !prefsName.contains("lock")) {
+                    Log.d("MW_DEBUG", "[$prefsName] refreshOtherPages: Starting UNIFIED Pano fill...")
+                    var i = 0
+                    while (i < fillOrder.size && isActive && visible) {
+                        if (isSwiping || isSwipeAnimating) {
+                            yield()
+                        }
+                        val p = fillOrder[i]
+                        if (synchronized(bitmapLock) { protectedIndices.contains(p) }) { i++; continue }
 
                         var nextUri: String? = null
                         synchronized(pageUris) { if (candidates.isNotEmpty()) nextUri = candidates.removeAt(0) }
                         if (nextUri == null) break
                         
-                        // MARK AS LOADING IMMEDIATELY
-                        synchronized(bitmapLock) { pageUris[p] = "Loading..." }
+                        // MARK AS LOADING ONLY IF EMPTY (keep existing URI valid while old bitmap is still displayed)
+                        synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageUris[p] = "Loading..." }
                         
-                        // 1. QUICK THUMBNAIL (Stage A)
-                        val thumb = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), 240, 240, isBackground = true, isThumbnail = true)
-                        if (thumb != null) {
-                            withContext(Dispatchers.Main) {
-                                synchronized(bitmapLock) {
-                                    if (pageBitmaps[p] == null) pageThumbnails[p] = thumb
-                                    else thumb.recycle()
+                        // 1. QUICK THUMBNAIL (Stage A) - Only decode if page has no bitmap
+                        val needsThumb = synchronized(bitmapLock) { pageBitmaps[p] == null }
+                        if (needsThumb) {
+                            val thumb = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), 240, 240, isBackground = true, isThumbnail = true)
+                            if (thumb != null) {
+                                withContext(Dispatchers.Main) {
+                                    synchronized(bitmapLock) {
+                                        if (pageBitmaps[p] == null) pageThumbnails[p] = thumb
+                                        else thumb.recycle()
+                                    }
+                                    requestDraw()
                                 }
-                                requestDraw()
                             }
                         }
 
@@ -2207,48 +2414,56 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         val b = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), surfaceWidth, surfaceHeight, isBackground = true)
                         if (b != null) {
                             val span = calculateSmartSpan(b.width, b.height, p, maxPanoramicSpan)
-                            val focal = if (span == 1 && smartCropEnabled) detectFaceFocalPoint(b, nextUri!!) else null
+                            val focal = if (span == 1 && smartCropEnabled) {
+                                SmartCropEngine.getCachedFocalPoint(nextUri!!, prefsName, applicationContext)
+                            } else null
                             
-                                    withContext(Dispatchers.Main) {
-                                        synchronized(bitmapLock) {
-                                            for (j in 0 until span) {
-                                                val targetP = (p + j) % detectedPages
-                                                if (protectedIndices.contains(targetP) && targetP != p) continue 
-                                                
-                                                val old = pageBitmaps[targetP]
-                                                pageBitmaps[targetP] = b
-                                                pageUris[targetP] = nextUri!!
-                                                pageScrollOffsets[targetP] = if (span > 1) j.toFloat() / (span - 1).toFloat() else null
-                                                pageFocalPoints[targetP] = focal
-                                                if (old != b && old != null) {
-                                                    var isStillUsed = false
-                                                    for(otherB in pageBitmaps.values) if(otherB == old) { isStillUsed = true; break }
-                                                    if(!isStillUsed) old.recycle()
-                                                }
-                                                protectedIndices.add(targetP)
-                                                pageThumbnails[targetP]?.recycle(); pageThumbnails.remove(targetP)
-                                            }
-                                            needsNodeUpdate = true
-                                            requestDraw()
+                            withContext(Dispatchers.Main) {
+                                synchronized(bitmapLock) {
+                                    for (j in 0 until span) {
+                                        val targetP = (p + j) % detectedPages
+                                        if ((protectedIndices.contains(targetP) && targetP != p) || (targetP == manualPageIndex && pageBitmaps[targetP] != null)) continue 
+                                        
+                                        val old = pageBitmaps[targetP]
+                                        pageBitmaps[targetP] = b
+                                        pageUris[targetP] = nextUri!!
+                                        pageScrollOffsets[targetP] = if (span > 1) j.toFloat() / (span - 1).toFloat() else null
+                                        pageFocalPoints[targetP] = focal
+                                        if (old != b && old != null) {
+                                            var isStillUsed = false
+                                            for(otherB in pageBitmaps.values) if(otherB == old) { isStillUsed = true; break }
+                                            if(!isStillUsed) old.recycle()
                                         }
+                                        protectedIndices.add(targetP)
+                                        pageThumbnails[targetP]?.recycle(); pageThumbnails.remove(targetP)
                                     }
-                                    addToHistory(nextUri!!)
-                                    delay(50)
-                                } else {
-                                    // Break corrupted image loop
-                                    addToHistory(nextUri!!)
+                                    needsNodeUpdate = true
+                                    requestDraw()
                                 }
+                            }
+                            if (focal == null && span == 1 && smartCropEnabled) {
+                                val isNearWake = !isPreview && (isBootPhase || (visible && (System.currentTimeMillis() - lastWakeUpTime) < 600L))
+                                scheduleAsyncFocalDetection(p, b, nextUri!!, delayMs = if (isNearWake) 150L else 0L)
+                            }
+                            addToHistory(nextUri!!)
+                            val isSlowWakePano = !isPreview && visible && (System.currentTimeMillis() - lastWakeUpTime) < 3000L
+                            delay(if (isSlowWakePano) 150L else 60L)
+                        } else {
+                            // Break corrupted image loop
+                            addToHistory(nextUri!!)
+                        }
                         i++
                     }
                 } else {
-                    // STANDARD PARALLEL LOADING (Now Consistent)
-                    val chunkSize = if (visible) 2 else 1 // Reduced from 3 to 2 for better UI stability
+                    // STANDARD PARALLEL LOADING (Staggered near wake-up to avoid unlock stutter)
+                    val isNearWake = !isPreview && visible && (System.currentTimeMillis() - lastWakeUpTime) < 3000L
+                    val chunkSize = if (visible && !isNearWake) 2 else 1
                     fillOrder.chunked(chunkSize).forEach { chunk ->
                         if (!isActive || !visible) return@launch
                         
-                        // YIELD TO USER INTERACTION (Lower delay for responsiveness)
+                        // YIELD TO USER INTERACTION (Yield CPU without freezing background load)
                         if (isSwiping || isSwipeAnimating) {
-                            delay(250)
+                            yield()
                         }
 
                         val jobs = chunk.map { p ->
@@ -2264,50 +2479,137 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 }
                                 if (nextUri == null) return@async
                                 
-                                // MARK AS LOADING IMMEDIATELY
-                                synchronized(bitmapLock) { pageUris[p] = "Loading..." }
+                                // MARK AS LOADING ONLY IF EMPTY (keep existing URI valid while old bitmap is still displayed)
+                                synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageUris[p] = "Loading..." }
 
-                                // 1. QUICK THUMBNAIL (Stage A)
-                                val thumb = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), 240, 240, isBackground = true, isThumbnail = true)
-                                if (thumb != null) {
-                                    withContext(Dispatchers.Main) {
-                                        synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageThumbnails[p] = thumb else thumb.recycle() }
-                                        requestDraw()
+                                val absDiff = kotlin.math.abs(p - manualPageIndex)
+                                val distFromActive = minOf(absDiff, detectedPages.coerceAtLeast(1) - absDiff)
+                                // 1. QUICK THUMBNAIL (Stage A) - Only decode for immediate neighbors when page has no bitmap
+                                val needsThumb = synchronized(bitmapLock) { pageBitmaps[p] == null }
+                                if (needsThumb && distFromActive <= 1) {
+                                    val thumb = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), 240, 240, isBackground = true, isThumbnail = true)
+                                    if (thumb != null) {
+                                        withContext(Dispatchers.Main) {
+                                            synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageThumbnails[p] = thumb else thumb.recycle() }
+                                            if (p == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating || distFromActive <= 1) {
+                                                requestDraw()
+                                            }
+                                        }
                                     }
                                 }
 
                                 // 2. HQ UPGRADE (Stage B) - SAME URI
                                 val b = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), surfaceWidth, surfaceHeight, isBackground = true)
-                                    if (b != null) {
-                                        val focal = if (smartCropEnabled) detectFaceFocalPoint(b, nextUri!!) else null
-                                        withContext(Dispatchers.Main) {
-                                            synchronized(bitmapLock) {
-                                                if (protectedIndices.contains(p)) { b.recycle(); return@withContext }
-                                                val old = pageBitmaps[p]
-                                                pageBitmaps[p] = b
-                                                pageUris[p] = nextUri!!
-                                                pageScrollOffsets[p] = null
-                                                pageFocalPoints[p] = focal
-                                                if (old != b) old?.recycle()
-                                                protectedIndices.add(p)
-                                                pageThumbnails[p]?.recycle(); pageThumbnails.remove(p)
-                                                needsNodeUpdate = true
-                                            }
-                                            requestDraw()
+                                if (b != null) {
+                                    val wakeElapsed = System.currentTimeMillis() - lastWakeUpTime
+                                    val focal = if (smartCropEnabled) {
+                                        val cached = SmartCropEngine.getCachedFocalPoint(nextUri!!, prefsName, applicationContext)
+                                        if (cached != null) {
+                                            cached
+                                        } else if (distFromActive <= 1 && !isBootPhase && (isPreview || !visible || wakeElapsed >= 600L)) {
+                                            SmartCropEngine.detectFocalPoint(b, nextUri!!, prefsName, applicationContext, engineScope, isBackground = false)
+                                        } else null
+                                    } else null
+                                    var placed = false
+                                    withContext(Dispatchers.Main) {
+                                        var shouldRedraw = false
+                                        synchronized(bitmapLock) {
+                                            if (protectedIndices.contains(p) || (p == manualPageIndex && pageBitmaps[p] != null)) { b.recycle(); return@withContext }
+                                            val old = pageBitmaps[p]
+                                            pageBitmaps[p] = b
+                                            pageUris[p] = nextUri!!
+                                            pageScrollOffsets[p] = null
+                                            pageFocalPoints[p] = focal
+                                            if (old != b) old?.recycle()
+                                            protectedIndices.add(p)
+                                            pageThumbnails[p]?.recycle(); pageThumbnails.remove(p)
+                                            val curDiff = kotlin.math.abs(p - manualPageIndex)
+                                            val curDist = minOf(curDiff, detectedPages.coerceAtLeast(1) - curDiff)
+                                            val isVisibleTarget = (p == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating || curDist <= 1)
+                                            if (isVisibleTarget) needsNodeUpdate = true
+                                            placed = true
+                                            shouldRedraw = isVisibleTarget
                                         }
-                                        addToHistory(nextUri!!)
-                                    } else {
-                                        // Break corrupted image loop
-                                        addToHistory(nextUri!!)
+                                        if (shouldRedraw) requestDraw()
                                     }
+                                    if (placed && focal == null && smartCropEnabled) {
+                                        val isNearWakeNow = !isPreview && visible && (System.currentTimeMillis() - lastWakeUpTime) < 600L
+                                        scheduleAsyncFocalDetection(p, b, nextUri!!, delayMs = if (isNearWakeNow) 150L else 0L)
+                                    }
+                                    addToHistory(nextUri!!)
+                                } else {
+                                    // Break corrupted image loop
+                                    addToHistory(nextUri!!)
+                                }
                             }
                         }
-                        jobs.awaitAll(); delay(if (visible) 100L else 500L)
+                        jobs.awaitAll(); delay(if (!visible && !isPreview) 500L else if (!isPreview && (System.currentTimeMillis() - lastWakeUpTime) < 3000L) 160L else 100L)
                     }
                 }
 
                 // --- PRIORITY GAP REPAIR ---
-                repairGaps(startIdx)
+                val missingAfterFill = synchronized(bitmapLock) {
+                    (0 until detectedPages).any {
+                        val b = pageBitmaps[it]
+                        b == null || b.isRecycled
+                    }
+                }
+                if (missingAfterFill) {
+                    repairGaps(startIdx, bypassMainLoadGate = true)
+                } else {
+                    needsOtherPagesRefresh = false
+                }
+            }
+        }
+
+        private fun refreshImmediateNeighbors() {
+            if (detectedPages <= 1) return
+            engineScope.launch(Dispatchers.IO) {
+                try {
+                    val fwdIdx = (manualPageIndex + 1) % detectedPages
+                    val bwdIdx = (manualPageIndex - 1 + detectedPages) % detectedPages
+
+                    val currentBmp = synchronized(bitmapLock) { pageBitmaps[manualPageIndex] }
+                    val neighborsToUpdate = mutableListOf<Int>()
+                    synchronized(bitmapLock) {
+                        if (pageBitmaps[fwdIdx] != currentBmp) neighborsToUpdate.add(fwdIdx)
+                        if (fwdIdx != bwdIdx && pageBitmaps[bwdIdx] != currentBmp) neighborsToUpdate.add(bwdIdx)
+                    }
+                    if (neighborsToUpdate.isEmpty()) return@launch
+
+                    val displayedUris = synchronized(bitmapLock) { pageUris.values.filter { it.isNotBlank() && it != "Loading..." }.toSet() }
+                    val rawCandidates = getNextWallpaperUriBatch(neighborsToUpdate.size + 4)
+                    val filtered = rawCandidates.filter { !displayedUris.contains(it) }.toMutableList()
+                    val candidates = if (filtered.isNotEmpty()) filtered else rawCandidates.toMutableList()
+
+                    for (p in neighborsToUpdate) {
+                        if (!isActive) break
+                        val uri = if (candidates.isNotEmpty()) candidates.removeAt(0) else break
+                        val b = decodeSampledBitmapFromUri(Uri.parse(uri), surfaceWidth, surfaceHeight, isBackground = true)
+                        if (b != null) {
+                            val span = calculateSmartSpan(b.width, b.height, p, maxPanoramicSpan)
+                            val focal = if (span == 1 && smartCropEnabled) detectFaceFocalPoint(b, uri) else null
+                            withContext(Dispatchers.Main) {
+                                synchronized(bitmapLock) {
+                                    val old = pageBitmaps[p]
+                                    pageBitmaps[p] = b
+                                    pageUris[p] = uri
+                                    pageFocalPoints[p] = focal
+                                    pageScrollOffsets[p] = null
+                                    if (old != null && old != b) {
+                                        val isStillUsed = pageBitmaps.values.any { it == old }
+                                        if (!isStillUsed) old.recycle()
+                                    }
+                                    needsNodeUpdate = true
+                                }
+                                if (visible) requestDraw()
+                            }
+                            addToHistory(uri)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("MW_DEBUG", "[$prefsName] refreshImmediateNeighbors failed: ${e.message}")
+                }
             }
         }
 
@@ -2434,15 +2736,24 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 }
 
                 if (rawBmp != null) {
-                    val focal = if (smartCropEnabled) detectFaceFocalPoint(rawBmp!!, currentUri) else null
-                    
-                    // Pre-calculate Panoramic info
+                    // Pre-calculate Panoramic info first so we know span
                     var span = 1
                     var scrollOffset: Float? = null
                     if (panoramicScrollEnabled && !prefsName.contains("lock")) {
                         span = calculateSmartSpan(rawBmp!!.width, rawBmp!!.height, manualPageIndex, maxPanoramicSpan)
                         if (span > 1) scrollOffset = 0f // Start from left segment for the active page
                     }
+
+                    // On Preview, Shake / Double-Tap, or Active rotation (outside initial boot or 600ms unlock),
+                    // compute focal point BEFORE starting the transition so the image never shifts after appearing!
+                    val isNearWake = !isPreview && (isBootPhase || (visible && (System.currentTimeMillis() - lastWakeUpTime) < 600L))
+                    val focal = if (span == 1 && smartCropEnabled) {
+                        if (isNearWake) {
+                            SmartCropEngine.getCachedFocalPoint(currentUri, prefsName, applicationContext)
+                        } else {
+                            detectFaceFocalPoint(rawBmp!!, currentUri)
+                        }
+                    } else null
 
                     withContext(Dispatchers.Main) {
                         if (!isActive) {
@@ -2457,14 +2768,21 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         nextSpan = span
                         
                         if (visible) {
+                            needsOtherPagesRefresh = detectedPages > 1
                             startTransition()
-                            preloadNextWallpaper() 
+                            preloadNextWallpaper()
+                            val wakeElapsed = if (isPreview) Long.MAX_VALUE else (System.currentTimeMillis() - lastWakeUpTime)
+                            refreshOtherPages(initialDelayMs = maxOf(if (wakeElapsed < 600L) 350L else 0L, transitionDuration))
+                            if (focal == null && span == 1 && smartCropEnabled) {
+                                scheduleAsyncFocalDetection(manualPageIndex, rawBmp!!, currentUri, delayMs = 0L)
+                            }
                         } else {
                             // SCREEN OFF: Instant swap and schedule next
                             val old = pageBitmaps[manualPageIndex]
                             pageBitmaps[manualPageIndex] = nextBitmap!!
                             pageFocalPoints[manualPageIndex] = nextFocalPoint
                             pageScrollOffsets[manualPageIndex] = nextScrollOffset
+                            pageUris[manualPageIndex] = currentUri
                             
                             // If it's a panorama, apply to adjacent pages immediately
                             if (nextSpan > 1) {
@@ -2477,14 +2795,21 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 }
                             }
 
+                            val swappedBitmap = nextBitmap!!
+                            val swappedSpan = nextSpan
                             nextBitmap = null
                             nextFocalPoint = null
                             nextScrollOffset = null
                             nextSpan = 1
                             if (old != pageBitmaps[manualPageIndex]) old?.recycle()
                             
-                            // JANGAN panggil scheduleRotation() atau preloadNextWallpaper() 
-                            // jika kita baru saja menyelesaikan rotasi idle.
+                            needsOtherPagesRefresh = detectedPages > 1
+                            scheduleRotation()
+                            preloadNextWallpaper()
+                            refreshImmediateNeighbors()
+                            if (focal == null && swappedSpan == 1 && smartCropEnabled) {
+                                scheduleAsyncFocalDetection(manualPageIndex, swappedBitmap, currentUri, delayMs = 100L)
+                            }
                         }
                         
                         // FIX: Ensure isLoading is cleared if manual rotation succeeds
@@ -2507,7 +2832,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             isTransitioning = true
             transitionAlpha = 0
             transitionStartTime = System.currentTimeMillis()
-            Choreographer.getInstance().postFrameCallback(frameCallback)
+            requestDraw()
         }
 
         private fun animateTransition() {
@@ -2576,10 +2901,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     }
                 }
                 
-                requestDraw()
                 scheduleRotation()
-            } else {
-                requestDraw()
             }
         }
 
@@ -2642,21 +2964,30 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
                     val currentMediaMode = prefs.getString("media_mode", "PHOTO_ONLY") ?: "PHOTO_ONLY"
                     var effectiveTarget = targetName
-                    var total = if (useFavorites) db.favoriteDao().getFavoriteCount(targetName, currentMediaMode) else db.scannedImageDao().getImageCount(targetName, currentMediaMode)
+                    var total = withContext(Dispatchers.IO) {
+                        if (useFavorites) db.favoriteDao().getBoundedFavoriteCount(targetName, currentMediaMode, 50)
+                        else db.scannedImageDao().getBoundedImageCount(targetName, currentMediaMode, 50)
+                    }
                     
                     if (total <= 0) {
                         // RE-SCAN PROTECTION: If database is empty, wait a bit for background scan to finish
                         delay(1500)
-                        total = if (useFavorites) db.favoriteDao().getFavoriteCount(targetName, currentMediaMode) else db.scannedImageDao().getImageCount(targetName, currentMediaMode)
+                        total = withContext(Dispatchers.IO) {
+                            if (useFavorites) db.favoriteDao().getBoundedFavoriteCount(targetName, currentMediaMode, 50)
+                            else db.scannedImageDao().getBoundedImageCount(targetName, currentMediaMode, 50)
+                        }
                     }
 
                     if (total <= 0 && targetName == "LOCK") {
                         // Fallback to HOME if LOCK has no media configured yet
-                        val homeTotal = if (useFavorites) db.favoriteDao().getFavoriteCount("HOME", currentMediaMode) else db.scannedImageDao().getImageCount("HOME", currentMediaMode)
+                        val homeTotal = withContext(Dispatchers.IO) {
+                            if (useFavorites) db.favoriteDao().getBoundedFavoriteCount("HOME", currentMediaMode, 50)
+                            else db.scannedImageDao().getBoundedImageCount("HOME", currentMediaMode, 50)
+                        }
                         if (homeTotal > 0) {
                             effectiveTarget = "HOME"
                             total = homeTotal
-                            Log.i("MW_DEBUG", "[$prefsName] Lock screen has no media, falling back to HOME media ($total candidates)")
+                            Log.i("MW_DEBUG", "[$prefsName] Lock screen has no media, falling back to HOME media ($total+ candidates)")
                         }
                     }
 
@@ -2675,8 +3006,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         return@launch
                     }
 
-                    val batchSize = 200.coerceAtMost(total)
-                    val uriCandidates = getNextWallpaperUriBatch(batchSize, effectiveTarget).toMutableList()
+                    val batchSize = (detectedPages * 3).coerceIn(12, 40).coerceAtMost(total)
+                    val uriCandidates = getNextWallpaperUriBatch(batchSize, effectiveTarget, total).toMutableList()
                     if (uriCandidates.isEmpty()) {
                         Log.w("MW_DEBUG", "[$prefsName] No unique candidates found after history check. Stopping load.")
                         isLoading = false
@@ -2744,7 +3075,14 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             span = span.coerceAtMost(detectedPages)
                         }
                         
-                        val f = if (b != null && span == 1 && smartCropEnabled) detectFaceFocalPoint(b, visibleUri) else null
+                        val isNearWake = !isPreview && (isBootPhase || (visible && (System.currentTimeMillis() - lastWakeUpTime) < 600L))
+                        val f = if (b != null && span == 1 && smartCropEnabled) {
+                            if (isNearWake) {
+                                SmartCropEngine.getCachedFocalPoint(visibleUri, prefsName, applicationContext)
+                            } else {
+                                detectFaceFocalPoint(b, visibleUri)
+                            }
+                        } else null
                         Triple(b, f, span)
                     }
                     
@@ -2783,6 +3121,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             }
                         }
                         if (firstBitmap != null) {
+                            if (firstFocal == null && firstSpan == 1 && smartCropEnabled) {
+                                scheduleAsyncFocalDetection(manualPageIndex, firstBitmap, visibleUri, delayMs = 0L)
+                            }
                             addToHistory(visibleUri)
                         }
                     }
@@ -2790,6 +3131,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     requestDraw()
 
                     if (!isActive || (!visible && !isPreview)) {
+                        needsOtherPagesRefresh = detectedPages > 1
                         isLoading = false
                         return@launch
                     }
@@ -2801,23 +3143,37 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             for (i in 0 until firstSpan) filledIndices.add((manualPageIndex + i) % detectedPages) 
                         }
 
-                        // LINEAR CLOCKWISE FILL: Start filling from the end of the first span.
-                        // This prevents fragmentation by always moving away from busy slots.
+                        // PRIORITY-RADIAL & DIRECTIONAL QUEUE:
                         val pOrder = mutableListOf<Int>()
-                        val startFrom = (manualPageIndex + firstSpan) % detectedPages
+                        val (stepForward, stepBackward) = if (lastSwipeDirection < 0) {
+                            Pair(-1, 1)
+                        } else {
+                            Pair(1, -1)
+                        }
+                        val added = mutableSetOf<Int>()
+                        val maxDistance = (detectedPages / 2).coerceAtLeast(1)
+                        for (d in 1..maxDistance) {
+                            val fwd = (manualPageIndex + (d * stepForward) + (detectedPages * d)) % detectedPages
+                            if (!filledIndices.contains(fwd) && added.add(fwd)) {
+                                pOrder.add(fwd)
+                            }
+                            val bwd = (manualPageIndex + (d * stepBackward) + (detectedPages * d)) % detectedPages
+                            if (!filledIndices.contains(bwd) && added.add(bwd)) {
+                                pOrder.add(bwd)
+                            }
+                        }
                         for (i in 0 until detectedPages) {
-                            val p = (startFrom + i) % detectedPages
-                            if (!filledIndices.contains(p)) {
+                            val p = (manualPageIndex + i) % detectedPages
+                            if (!filledIndices.contains(p) && added.add(p)) {
                                 pOrder.add(p)
                             }
                         }
 
                         var iIdx = 0
                         while (iIdx < pOrder.size && isActive && (visible || isPreview)) {
-                            // YIELD TO USER INTERACTION: Pause loading if user is swiping
+                            // YIELD TO USER INTERACTION: Yield CPU without freezing background load
                             if (isSwiping || isSwipeAnimating) {
-                                delay(300)
-                                continue
+                                yield()
                             }
                             
                             val p = pOrder[iIdx]
@@ -2831,7 +3187,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             val b = withContext(Dispatchers.IO) { decodeSampledBitmapFromUri(Uri.parse(uri), surfaceWidth, surfaceHeight, isBackground = true) }
                             if (b != null) {
                                 val span = calculateSmartSpan(b.width, b.height, p, maxPanoramicSpan)
-                                val focal = if (span == 1 && smartCropEnabled) detectFaceFocalPoint(b, uri) else null
+                                val focal = if (span == 1 && smartCropEnabled) {
+                                    SmartCropEngine.getCachedFocalPoint(uri, prefsName, applicationContext)
+                                } else null
                                 
                                 withContext(Dispatchers.Main) {
                                     synchronized(bitmapLock) {
@@ -2860,6 +3218,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     }
                                     requestDraw()
                                 }
+                                if (focal == null && span == 1 && smartCropEnabled) {
+                                    scheduleAsyncFocalDetection(p, b, uri, delayMs = 0L)
+                                }
                                 addToHistory(uri)
                             } else {
                                 // Break corrupted image loop
@@ -2880,9 +3241,9 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         priorityOrder.chunked(chunkSize).forEach { chunk ->
                             if (!isActive || (!visible && !isPreview)) return@launch
                             
-                            // YIELD TO USER INTERACTION (Lower delay for responsiveness)
+                            // YIELD TO USER INTERACTION (Yield CPU without freezing background load)
                             if (isSwiping || isSwipeAnimating) {
-                                delay(250)
+                                yield()
                             }
 
                             chunk.map { p ->
@@ -2900,20 +3261,36 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     }
                                     val uri = selectedUri ?: return@async
 
-                                    // 1. QUICK THUMBNAIL (Stage A)
-                                    val thumb = decodeSampledBitmapFromUri(Uri.parse(uri), 240, 240, isBackground = true, isThumbnail = true)
-                                    if (thumb != null) {
-                                        withContext(Dispatchers.Main) {
-                                            synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageThumbnails[p] = thumb else thumb.recycle() }
-                                            requestDraw()
+                                    val absDiff = kotlin.math.abs(p - manualPageIndex)
+                                    val distFromActive = minOf(absDiff, targetPageCount.coerceAtLeast(1) - absDiff)
+                                    // 1. QUICK THUMBNAIL (Stage A) - Only decode for immediate neighbors to avoid double I/O at boot
+                                    if (distFromActive <= 1) {
+                                        val thumb = decodeSampledBitmapFromUri(Uri.parse(uri), 240, 240, isBackground = true, isThumbnail = true)
+                                        if (thumb != null) {
+                                            withContext(Dispatchers.Main) {
+                                                synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageThumbnails[p] = thumb else thumb.recycle() }
+                                                if (p == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating || distFromActive <= 1) {
+                                                    requestDraw()
+                                                }
+                                            }
                                         }
                                     }
 
                                     // 2. HQ UPGRADE (Stage B) - SAME URI
                                     val b = decodeSampledBitmapFromUri(Uri.parse(uri), surfaceWidth, surfaceHeight, isBackground = true)
                                     if (b != null) {
-                                        val focal = if (smartCropEnabled) detectFaceFocalPoint(b, uri) else null
+                                        val wakeElapsed = System.currentTimeMillis() - lastWakeUpTime
+                                        val focal = if (smartCropEnabled) {
+                                            val cached = SmartCropEngine.getCachedFocalPoint(uri, prefsName, applicationContext)
+                                            if (cached != null) {
+                                                cached
+                                            } else if (distFromActive <= 1 && !isBootPhase && (isPreview || !visible || wakeElapsed >= 600L)) {
+                                                SmartCropEngine.detectFocalPoint(b, uri, prefsName, applicationContext, engineScope, isBackground = false)
+                                            } else null
+                                        } else null
+                                        var placed = false
                                         withContext(Dispatchers.Main) {
+                                            var shouldRedraw = false
                                             synchronized(bitmapLock) {
                                                 if (filledIndicesNonPano.contains(p)) { b.recycle(); return@withContext }
                                                 val old = pageBitmaps[p]
@@ -2924,9 +3301,17 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                                 if (old != b) old?.recycle()
                                                 filledIndicesNonPano.add(p)
                                                 pageThumbnails[p]?.recycle(); pageThumbnails.remove(p)
-                                                needsNodeUpdate = true
+                                                val curDiff = kotlin.math.abs(p - manualPageIndex)
+                                                val curDist = minOf(curDiff, detectedPages.coerceAtLeast(1) - curDiff)
+                                                val isVisibleTarget = (p == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating || curDist <= 1)
+                                                if (isVisibleTarget) needsNodeUpdate = true
+                                                placed = true
+                                                shouldRedraw = isVisibleTarget
                                             }
-                                            requestDraw()
+                                            if (shouldRedraw) requestDraw()
+                                        }
+                                        if (placed && focal == null && smartCropEnabled) {
+                                            scheduleAsyncFocalDetection(p, b, uri, delayMs = 0L)
                                         }
                                         addToHistory(uri)
                                     } else {
@@ -2935,12 +3320,16 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     }
                                 }
                             }.awaitAll()
-                            delay(if (isBootPhase) 50L else 100L)
+                            val chunkHasNearNeighbor = chunk.any { cp ->
+                                val d = kotlin.math.abs(cp - manualPageIndex)
+                                minOf(d, targetPageCount.coerceAtLeast(1) - d) <= 1
+                            }
+                            delay(if (isBootPhase) (if (chunkHasNearNeighbor) 100L else 450L) else 100L)
                         }
                     }
 
                     // PRIORITY GAP REPAIR
-                    repairGaps(manualPageIndex)
+                    repairGaps(manualPageIndex, bypassMainLoadGate = true)
                     
                     if (isActive) {
                         withContext(Dispatchers.Main) { 
@@ -2957,13 +3346,14 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             if (missingIndices.isEmpty()) {
                                 isLoading = false
                                 isFreshStart = false // First load complete, exit boot optimization
+                                needsOtherPagesRefresh = false
                                 Log.d("MW_DEBUG", "[$prefsName] All pages confirmed ($finalSize). Loading FINISHED.")
                             } else {
                                 Log.w("MW_DEBUG", "[$prefsName] Recovery: Sync failed for $missingIndices. Triggering automatic repair.")
                                 // SMART RECOVERY: Don't just sit there, try to fix the missing gaps immediately
                                 engineScope.launch { 
                                     delay(800)
-                                    repairGaps(manualPageIndex) 
+                                    repairGaps(manualPageIndex, bypassMainLoadGate = true) 
                                 }
                             }
                             requestDraw()
@@ -2986,12 +3376,12 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
         }
 
-        private fun repairGaps(priorityIndex: Int, checkOnlyNeighbors: Boolean = false) {
+        private fun repairGaps(priorityIndex: Int, checkOnlyNeighbors: Boolean = false, bypassMainLoadGate: Boolean = false) {
             if (detectedPages <= 0 || !isServiceEnabled || isPlayingVideo || mediaMode == "VIDEO_ONLY") return
             
             // SMART GATING: Don't fight with the main loader for bulk repairs.
-            // But if it's a specific neighbor check from a user swipe, BYPASS the gate.
-            if (!checkOnlyNeighbors && (isLoading || mainLoadJob?.isActive == true)) {
+            // But if it's a specific neighbor check from a user swipe, or called at end of main loader, BYPASS the gate.
+            if (!checkOnlyNeighbors && !bypassMainLoadGate && (isLoading || mainLoadJob?.isActive == true)) {
                 return
             }
             
@@ -3107,7 +3497,17 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     }
                                 }
 
-                                val focal = if (span == 1 && smartCropEnabled) detectFaceFocalPoint(b, fallbackUri) else null
+                                val absDiff = kotlin.math.abs(i - manualPageIndex)
+                                val distFromActive = minOf(absDiff, detectedPages.coerceAtLeast(1) - absDiff)
+                                val wakeElapsed = System.currentTimeMillis() - lastWakeUpTime
+                                val focal = if (span == 1 && smartCropEnabled) {
+                                    if (i == manualPageIndex || isPreview || (distFromActive <= 1 && !isBootPhase && (!visible || wakeElapsed >= 600L))) {
+                                        SmartCropEngine.detectFocalPoint(b, fallbackUri, prefsName, applicationContext, engineScope, isBackground = false)
+                                    } else {
+                                        SmartCropEngine.getCachedFocalPoint(fallbackUri, prefsName, applicationContext)
+                                    }
+                                } else null
+                                var repaired = false
                                 withContext(Dispatchers.Main) {
                                     synchronized(bitmapLock) {
                                         for (j in 0 until span) {
@@ -3125,11 +3525,15 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                                 val isStillNeeded = pageBitmaps.values.any { it == old }
                                                 if (!isStillNeeded) old.recycle()
                                             }
+                                            repaired = true
                                         }
                                         needsNodeUpdate = true
                                         Log.d("MW_DEBUG", "[$prefsName] [REPAIR] SUCCESS: Page $i now contains $fallbackUri")
                                     }
                                     requestDraw()
+                                }
+                                if (repaired && focal == null && span == 1 && smartCropEnabled) {
+                                    scheduleAsyncFocalDetection(i, b, fallbackUri, delayMs = 0L)
                                 }
                                 addToHistory(fallbackUri)
                             } else {
@@ -3145,10 +3549,16 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             val b = pageBitmaps[it]
                             b == null || b.isRecycled 
                         }
-                        if (missingIndices.isNotEmpty() && !checkOnlyNeighbors) {
+                        if (missingIndices.isEmpty()) {
+                            needsOtherPagesRefresh = false
+                        } else if (!checkOnlyNeighbors) {
                             Log.w("MW_DEBUG", "[$prefsName] [REPAIR] Still missing pages $missingIndices. Retrying in 1s...")
-                            delay(1000)
-                            repairGaps(priorityIndex)
+                            engineScope.launch {
+                                delay(1000)
+                                if (isActive && (visible || isPreview)) {
+                                    repairGaps(priorityIndex)
+                                }
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -3169,114 +3579,106 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         }
 
         private suspend fun detectFaceFocalPoint(bitmap: Bitmap, uriString: String): PointF? {
-            val db = AppDatabase.getDatabase(applicationContext)
-            val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
-            val useFavorites = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getBoolean("use_favorites_only", false)
+            return SmartCropEngine.detectFocalPoint(bitmap, uriString, prefsName, applicationContext, engineScope)
+        }
 
-            // 1. Check Cache first
-            val cached = withContext(Dispatchers.IO) {
-                if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
-                else db.scannedImageDao().getFocalPoint(uriString, targetName)
-            }
+        private fun scheduleAsyncFocalDetection(
+            pageIndex: Int,
+            sourceBitmap: Bitmap,
+            uriString: String,
+            delayMs: Long = 0L
+        ) {
+            if (!smartCropEnabled) return
+            engineScope.launch(Dispatchers.IO) {
+                val initDiff = kotlin.math.abs(pageIndex - manualPageIndex)
+                val initDist = minOf(initDiff, detectedPages.coerceAtLeast(1) - initDiff)
+                val isPriorityStart = (initDist <= 1) || isTransitioning || isSwiping || isSwipeAnimating
+                val effectiveDelay = if (isBootPhase && !isPriorityStart) maxOf(delayMs, 200L) else delayMs
+                if (effectiveDelay > 0L) delay(effectiveDelay)
+                if (!isActive) return@launch
 
-            if (cached?.focalX != null && cached.focalY != null) {
-                return PointF(cached.focalX, cached.focalY)
-            }
+                // Create a lightweight 320px proxy inside bitmapLock so sourceBitmap can never be recycled mid-scale
+                val proxy = synchronized(bitmapLock) {
+                    val stillDisplayed = (pageBitmaps[pageIndex] == sourceBitmap && pageUris[pageIndex] == uriString) ||
+                        (nextBitmap == sourceBitmap && pageUris[pageIndex] == uriString)
+                    if (!stillDisplayed || sourceBitmap.isRecycled) null
+                    else {
+                        val maxSide = maxOf(sourceBitmap.width, sourceBitmap.height).coerceAtLeast(1)
+                        val scale = (320f / maxSide).coerceAtMost(1f)
+                        try {
+                            Bitmap.createScaledBitmap(
+                                sourceBitmap,
+                                (sourceBitmap.width * scale).toInt().coerceAtLeast(1),
+                                (sourceBitmap.height * scale).toInt().coerceAtLeast(1),
+                                true
+                            )
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                } ?: return@launch
 
-            val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            val manX = prefs.getFloat("manual_focal_x", 0.5f)
-            val manY = prefs.getFloat("manual_focal_y", 0.4f)
-            val fallback = PointF(manX, manY)
-
-            // Downscale for faster and more accurate pattern recognition (Industry Standard)
-            val targetSize = 480
-            val scale = (targetSize.toFloat() / maxOf(bitmap.width, bitmap.height)).coerceAtMost(1f)
-
-            // OPTIMIZED: Use InputImage.fromBitmap directly or a small scaled copy.
-            // Avoid copying the full-resolution bitmap to prevent GC pressure.
-            val detectionImage = if (scale < 1f) {
                 try {
-                    val scaled = Bitmap.createScaledBitmap(
-                        bitmap,
-                        (bitmap.width * scale).toInt().coerceAtLeast(1),
-                        (bitmap.height * scale).toInt().coerceAtLeast(1),
-                        true
+                    val curDiffBeforeRun = kotlin.math.abs(pageIndex - manualPageIndex)
+                    val curDistBeforeRun = minOf(curDiffBeforeRun, detectedPages.coerceAtLeast(1) - curDiffBeforeRun)
+                    val isPriorityRun = (curDistBeforeRun <= 1) || isTransitioning || isSwiping || isSwipeAnimating
+                    val detected = SmartCropEngine.detectFocalPoint(
+                        proxy,
+                        uriString,
+                        prefsName,
+                        applicationContext,
+                        engineScope,
+                        isBackground = !isPriorityRun
                     )
-                    val input = com.google.mlkit.vision.common.InputImage.fromBitmap(scaled, 0)
-                    // We still need to keep 'scaled' until detection is done, but it's much smaller.
-                    Pair(input, scaled)
-                } catch (e: Exception) { null }
-            } else {
-                Pair(com.google.mlkit.vision.common.InputImage.fromBitmap(bitmap, 0), null)
-            }
-
-            if (detectionImage == null) return fallback
-
-            val (image, scaledBitmap) = detectionImage
-            val dWidth = if (scaledBitmap != null) scaledBitmap.width else bitmap.width
-            val dHeight = if (scaledBitmap != null) scaledBitmap.height else bitmap.height
-
-            // Reuse or initialize the detector ONCE (Global Singleton)
-            if (globalFaceDetector == null) {
-                val options = com.google.mlkit.vision.face.FaceDetectorOptions.Builder()
-                    .setPerformanceMode(com.google.mlkit.vision.face.FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                    .setLandmarkMode(com.google.mlkit.vision.face.FaceDetectorOptions.LANDMARK_MODE_NONE)
-                    .setClassificationMode(com.google.mlkit.vision.face.FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-                    .setMinFaceSize(0.15f) // Optimized for faster detection
-                    .build()
-                globalFaceDetector = com.google.mlkit.vision.face.FaceDetection.getClient(options)
-            }
-            
-            val detector = globalFaceDetector ?: run {
-                scaledBitmap?.recycle()
-                return fallback
-            }
-
-            return try {
-                val task = detector.process(image)
-
-                // CRITICAL: Only recycle when ML Kit task is completely finished.
-                task.addOnCompleteListener {
-                    try { scaledBitmap?.recycle() } catch (e: Exception) {}
+                    withContext(Dispatchers.Main) {
+                        var updated = false
+                        var shouldRedraw = false
+                        synchronized(bitmapLock) {
+                            if (pageUris[pageIndex] == uriString) {
+                                pageFocalPoints[pageIndex] = detected
+                                if (nextBitmap == sourceBitmap) nextFocalPoint = detected
+                                val curDiff = kotlin.math.abs(pageIndex - manualPageIndex)
+                                val curDist = minOf(curDiff, detectedPages.coerceAtLeast(1) - curDiff)
+                                val isVisibleTarget = (pageIndex == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating || curDist <= 1)
+                                if (isVisibleTarget) {
+                                    needsNodeUpdate = true
+                                    shouldRedraw = true
+                                }
+                                updated = true
+                            }
+                        }
+                        if (updated && shouldRedraw && visible) requestDraw()
+                    }
+                } finally {
+                    try {
+                        if (!proxy.isRecycled) proxy.recycle()
+                    } catch (_: Exception) {}
                 }
-                
-                // Optimized timeout for background detection
-                val faces = withTimeoutOrNull(2500L) {
-                    suspendCancellableCoroutine<List<com.google.mlkit.vision.face.Face>> { cont ->
-                        task.addOnSuccessListener { if (cont.isActive) cont.resume(it) }
-                            .addOnFailureListener { if (cont.isActive) cont.resume(emptyList()) }
-                    }
-                } ?: emptyList()
-                
-                if (faces.isNotEmpty()) {
-                    val mainFace = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }!!
-                    val focal = PointF(mainFace.boundingBox.centerX() / dWidth.toFloat(), 
-                                       mainFace.boundingBox.centerY() / dHeight.toFloat())
-                    Log.d("MultiWallpaper", "Main face detected at: $focal (using ${dWidth}x${dHeight} proxy)")
-                    
-                    // 2. Save result to Cache
-                    engineScope.launch(Dispatchers.IO) {
-                        if (useFavorites) db.favoriteDao().updateFocalPoint(uriString, targetName, focal.x, focal.y)
-                        else db.scannedImageDao().updateFocalPoint(uriString, targetName, focal.x, focal.y)
-                    }
-                    
-                    focal
-                } else {
-                    // Also save fallback so we don't scan empty/no-face images repeatedly
-                    engineScope.launch(Dispatchers.IO) {
-                        if (useFavorites) db.favoriteDao().updateFocalPoint(uriString, targetName, fallback.x, fallback.y)
-                        else db.scannedImageDao().updateFocalPoint(uriString, targetName, fallback.x, fallback.y)
-                    }
-                    fallback // Fallback slightly above center
-                }
-            } catch (e: Exception) { 
-                fallback // Fallback slightly above center on error
             }
         }
 
         private fun decodeSampledBitmapFromUri(uri: Uri, reqWidth: Int, reqHeight: Int, isBackground: Boolean = false, isThumbnail: Boolean = false): Bitmap? {
             return try {
-                // TRY FAST I/O: Use FileDescriptor for seeking (Only if supported by provider)
+                // FASTEST I/O: Direct file path decode skips ContentResolver & InputStream 10MB Skia buffers
+                val filePath = uri.path
+                if (uri.scheme == "file" && !filePath.isNullOrBlank()) {
+                    val orientation = try {
+                        val exif = androidx.exifinterface.media.ExifInterface(filePath)
+                        exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION, androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL)
+                    } catch (_: Exception) { androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL }
+
+                    val opt = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(filePath, opt)
+                    if (opt.outWidth > 0 && opt.outHeight > 0) {
+                        val finalBmp = performActualDecode(uri, opt, orientation, isBackground, isThumbnail, filePath = filePath)
+                        if (finalBmp != null) {
+                            Log.d("MW_DEBUG", "[$prefsName] Decoded via File: $uri")
+                            return finalBmp
+                        }
+                    }
+                }
+
+                // FAST I/O: Use FileDescriptor with explicit lseek(0) rewind between EXIF, bounds, and decode
                 val pfd = try { contentResolver.openFileDescriptor(uri, "r") } catch (e: Exception) { null }
                 
                 if (pfd != null) {
@@ -3284,14 +3686,18 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         val fd = handle.fileDescriptor
                         
                         val orientation = try {
+                            android.system.Os.lseek(fd, 0L, android.system.OsConstants.SEEK_SET)
                             val exif = androidx.exifinterface.media.ExifInterface(fd)
                             exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION, androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL)
-                        } catch (e: Exception) { androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL }
+                        } catch (_: Exception) { androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL }
 
                         val opt = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        try { android.system.Os.lseek(fd, 0L, android.system.OsConstants.SEEK_SET) } catch (_: Exception) {}
                         BitmapFactory.decodeFileDescriptor(fd, null, opt)
 
-                        performActualDecode(uri, opt, orientation, isBackground, isThumbnail, fd = fd)
+                        if (opt.outWidth > 0 && opt.outHeight > 0) {
+                            performActualDecode(uri, opt, orientation, isBackground, isThumbnail, fd = fd)
+                        } else null
                     }
                     
                     if (finalBmp != null) {
@@ -3320,7 +3726,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
         }
 
-        private fun performActualDecode(uri: Uri, opt: BitmapFactory.Options, orientation: Int, isBackground: Boolean, isThumbnail: Boolean, fd: java.io.FileDescriptor? = null): Bitmap? {
+        private fun performActualDecode(uri: Uri, opt: BitmapFactory.Options, orientation: Int, isBackground: Boolean, isThumbnail: Boolean, fd: java.io.FileDescriptor? = null, filePath: String? = null): Bitmap? {
             val baseRes = when {
                 isThumbnail -> 240
                 wallpaperQuality == "HIGH" -> 1920
@@ -3337,7 +3743,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 maxHeight = (maxHeight * factor).toInt().coerceAtLeast(720)
             }
 
-            opt.inSampleSize = calculateInSampleSize(opt, maxWidth, maxHeight)
+            opt.inSampleSize = calculateInSampleSize(opt, maxWidth, maxHeight, isThumbnail)
             opt.inJustDecodeBounds = false
             
             opt.inPreferredConfig = when {
@@ -3350,52 +3756,95 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 opt.inMutable = true
+                if (opt.inPreferredConfig == Bitmap.Config.ARGB_8888) {
+                    opt.inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+                }
             }
 
-            val decoded = if (fd != null) {
-                BitmapFactory.decodeFileDescriptor(fd, null, opt)
-            } else {
-                contentResolver.openInputStream(uri)?.use { i2 -> BitmapFactory.decodeStream(i2, null, opt) }
-            }
-            
-            return if (decoded != null) {
-                val isLowPriority = lightModeEnabled || isBackground || wallpaperQuality == "LOW"
-                val finalBmp = if (isLowPriority && (decoded.width > maxWidth || decoded.height > maxHeight)) {
-                    val scale = Math.min(maxWidth.toFloat() / decoded.width, maxHeight.toFloat() / decoded.height)
-                    val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
-                    val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
-                    
-                    val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-                    if (scaled != decoded) decoded.recycle()
-                    scaled
-                } else decoded
+            val prevThreadPrio = if (isBackground) {
+                try {
+                    android.os.Process.getThreadPriority(android.os.Process.myTid()).also {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                    }
+                } catch (_: Exception) { null }
+            } else null
 
-                val ramUsage = finalBmp.byteCount / (1024f * 1024f)
-                Log.d("MW_DEBUG", String.format(
-                    "[%s] Final Bitmap: %dx%d | RAM: %.2f MB | Quality: %s",
-                    prefsName, finalBmp.width, finalBmp.height, ramUsage, wallpaperQuality
-                ))
+            return try {
+                val decoded = when {
+                    filePath != null -> BitmapFactory.decodeFile(filePath, opt)
+                    fd != null -> {
+                        try { android.system.Os.lseek(fd, 0L, android.system.OsConstants.SEEK_SET) } catch (_: Exception) {}
+                        BitmapFactory.decodeFileDescriptor(fd, null, opt)
+                    }
+                    else -> contentResolver.openInputStream(uri)?.use { i2 -> BitmapFactory.decodeStream(i2, null, opt) }
+                }
+                
+                if (decoded != null) {
+                    val isLowPriority = lightModeEnabled || isBackground || wallpaperQuality == "LOW"
+                    val finalBmp = if (isLowPriority && (decoded.width > maxWidth || decoded.height > maxHeight)) {
+                        val scale = Math.min(maxWidth.toFloat() / decoded.width, maxHeight.toFloat() / decoded.height)
+                        val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+                        val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+                        
+                        val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                        if (scaled != decoded) decoded.recycle()
+                        scaled
+                    } else decoded
 
-                if (orientation != androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL) {
+                    WallpaperLog.d("MW_DEBUG") {
+                        val ramUsage = finalBmp.byteCount / (1024f * 1024f)
+                        String.format(
+                            "[%s] Final Bitmap: %dx%d | RAM: %.2f MB | Quality: %s",
+                            prefsName, finalBmp.width, finalBmp.height, ramUsage, wallpaperQuality
+                        )
+                    }
+
                     val matrix = Matrix()
+                    var needsTransform = true
                     when (orientation) {
                         androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
                         androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
                         androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
                         androidx.exifinterface.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
                         androidx.exifinterface.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                        else -> needsTransform = false
                     }
-                    val rotated = Bitmap.createBitmap(finalBmp, 0, 0, finalBmp.width, finalBmp.height, matrix, true)
-                    if (rotated != finalBmp) finalBmp.recycle()
-                    rotated
-                } else finalBmp
-            } else null
+                    val resultBmp = if (needsTransform) {
+                        val rotated = Bitmap.createBitmap(finalBmp, 0, 0, finalBmp.width, finalBmp.height, matrix, true)
+                        if (rotated != finalBmp) finalBmp.recycle()
+                        rotated
+                    } else finalBmp
+                    if (!isThumbnail) {
+                        try { resultBmp.prepareToDraw() } catch (_: Exception) {}
+                    }
+                    resultBmp
+                } else null
+            } finally {
+                if (prevThreadPrio != null) {
+                    try {
+                        android.os.Process.setThreadPriority(prevThreadPrio)
+                    } catch (_: Exception) {}
+                }
+            }
         }
 
-        private fun calculateInSampleSize(opt: BitmapFactory.Options, rw: Int, rh: Int): Int {
-            var s = 1; if (opt.outHeight > rh || opt.outWidth > rw) {
-                val hh = opt.outHeight / 2; val hw = opt.outWidth / 2
-                while (hh / s >= rh && hw / s >= rw) s *= 2
+        private fun calculateInSampleSize(opt: BitmapFactory.Options, rw: Int, rh: Int, isThumbnail: Boolean = false): Int {
+            var s = 1
+            if (opt.outHeight > rh || opt.outWidth > rw) {
+                if (isThumbnail) {
+                    val hh = opt.outHeight / 2
+                    val hw = opt.outWidth / 2
+                    while (hh / s >= rh || hw / s >= rw) s *= 2
+                } else {
+                    val minTarget = (minOf(rw, rh) * 0.65f).toInt().coerceAtLeast(480)
+                    val maxTarget = maxOf(rw, rh)
+                    while (
+                        maxOf(opt.outWidth / (s * 2), opt.outHeight / (s * 2)) >= maxTarget &&
+                        minOf(opt.outWidth / (s * 2), opt.outHeight / (s * 2)) >= minTarget
+                    ) {
+                        s *= 2
+                    }
+                }
             }
             return s
         }
@@ -3466,8 +3915,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             canvas.drawArc(loadingRect, angle, 270f, false, loadingCirclePaint)
             
             // THROTTELED REDRAW: Limit loading animation to ~30 FPS to save CPU and RAM for cleanup
-            handler.removeCallbacks(drawRunnable)
-            handler.postDelayed(drawRunnable, 33)
+            handler.removeCallbacks(loadingRedrawRunnable)
+            handler.postDelayed(loadingRedrawRunnable, 33)
         }
 
         private fun drawCanvas(canvas: Canvas) {
@@ -3492,10 +3941,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
             val idx = pos.roundToInt() % detectedPages
 
-            if (pageBitmaps[idx] == null && !isTransitioning) {
+            if (pageBitmaps[idx] == null && pageThumbnails[idx] == null && !isTransitioning) {
                 // PANIC REPAIR: If the current visible page is empty, trigger immediate repair
                 val now = System.currentTimeMillis()
-                if (!isLoading && repairGapsJob?.isActive != true && (now - lastPanicRepairTime > 2000)) {
+                if (!isLoading && mainLoadJob?.isActive != true && repairGapsJob?.isActive != true && (now - lastPanicRepairTime > 2000)) {
                     lastPanicRepairTime = now
                     Log.w("MW_DEBUG", "[$prefsName] Panic Repair: Visible page $idx is empty! (isLoading=$isLoading). Triggering repair.")
                     engineScope.launch { repairGaps(idx, checkOnlyNeighbors = true) }
@@ -3536,8 +3985,24 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 scrollOffset = pageScrollOffsets[idx]
             }
 
-            // MODERN VISUAL EFFECTS PIPELINE (Android 12+)
-            if (android.os.Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated) {
+            // INSTANT FALLBACK GUARD:
+            // When subject focus is enabled, NEVER leave focal as null!
+            // If background AI face detection has not finished yet (e.g. fresh image swap or shake),
+            // immediately provide an effective focal point at upper-center (manual_focal_x/y or 0.5, 0.4).
+            // This guarantees drawSharpSubject is ALWAYS drawn from frame #1,
+            // completely eliminating the glitch where the entire screen is blurred/dimmed!
+            val effectiveFocal = focal ?: if (subjectFocusEnabled) {
+                PointF(manualFocalX, manualFocalY)
+            } else null
+
+            val hqBitmap = pageBitmaps[idx]
+            val thumbBitmap = pageThumbnails[idx]
+            val isUsingPlaceholder = hqBitmap == null && thumbBitmap != null
+            val needsBlurNode = android.os.Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated &&
+                ((blurEnabled && blurRadius > 0f) || isUsingPlaceholder)
+
+            // MODERN VISUAL EFFECTS PIPELINE (Android 12+) - Use RenderNode only when blur is actually active
+            if (needsBlurNode) {
                 try {
                     if (visualEffectNode == null) {
                         visualEffectNode = RenderNode("VisualEffects")
@@ -3548,11 +4013,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     
                     // GPU SMART CACHE: Re-record cuma kalau perlu (Wallpaper ganti atau Efek berubah)
                     if (needsNodeUpdate || lastRenderedIdx != idx) {
-                        // SMART BLUR: If HQ is missing but thumbnail exists, apply heavy blur to thumbnail
-                        val hqBitmap = pageBitmaps[idx]
-                        val thumbBitmap = pageThumbnails[idx]
-                        val isUsingPlaceholder = hqBitmap == null && thumbBitmap != null
-                        
                         // Apply Blur to the Node (Global background blur OR placeholder blur)
                         val baseBlur = if (blurEnabled) blurRadius else 0f
                         val placeholderBlur = if (isUsingPlaceholder) 40f else 0f
@@ -3585,15 +4045,15 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     canvas.drawRenderNode(node)
                     
                     // Apply Spotlight/Vignette (Drawn OUTSIDE the blurred node to keep edges sharp)
-                    if (subjectFocusEnabled && focal != null && dimEnabled && dimIntensity > 0f) {
-                        drawSubjectFocus(canvas, w.toFloat(), h.toFloat(), focal)
+                    if (subjectFocusEnabled && effectiveFocal != null && dimEnabled && dimIntensity > 0f) {
+                        drawSubjectFocus(canvas, w.toFloat(), h.toFloat(), effectiveFocal)
                     } else if (vignetteModeEnabled && dimEnabled && dimIntensity > 0f) {
                         drawSubjectFocus(canvas, w.toFloat(), h.toFloat(), PointF(0.5f, 0.5f))
                     }
                     
                     // TRUE PORTRAIT MODE: Draw a SHARP subject on top
-                    if (subjectFocusEnabled && focal != null && blurEnabled && blurRadius > 0f) {
-                        drawSharpSubject(canvas, w.toFloat(), h.toFloat(), focal, isFluid, pos, idx)
+                    if (subjectFocusEnabled && effectiveFocal != null && blurEnabled && blurRadius > 0f) {
+                        drawSharpSubject(canvas, w.toFloat(), h.toFloat(), effectiveFocal, isFluid, pos, idx)
                     } else if (vignetteModeEnabled && blurEnabled && blurRadius > 0f) {
                         drawSharpSubject(canvas, w.toFloat(), h.toFloat(), PointF(0.5f, 0.5f), isFluid, pos, idx)
                     }
@@ -3602,19 +4062,16 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     drawWallpaperContent(canvas, w, h, isFluid, pos, idx)
                 }
             } else {
-                // FALLBACK for older Android or non-HW canvas
-                val hqBitmap = pageBitmaps[idx]
-                val thumbBitmap = pageThumbnails[idx]
-                
-                if (hqBitmap == null && thumbBitmap != null) {
-                    drawSingleBitmap(canvas, thumbBitmap, w, h, idx)
+                // Direct hardware canvas path (zero offscreen RenderNode overhead when blur is off)
+                if (isUsingPlaceholder) {
+                    drawSingleBitmap(canvas, thumbBitmap!!, w, h, idx)
                 } else {
                     drawWallpaperContent(canvas, w, h, isFluid, pos, idx)
                 }
 
-                if (subjectFocusEnabled && focal != null) {
-                    if (dimEnabled && dimIntensity > 0f) drawSubjectFocus(canvas, w.toFloat(), h.toFloat(), focal)
-                    if (blurEnabled && blurRadius > 0f) drawSharpSubject(canvas, w.toFloat(), h.toFloat(), focal, isFluid, pos, idx)
+                if (subjectFocusEnabled && effectiveFocal != null) {
+                    if (dimEnabled && dimIntensity > 0f) drawSubjectFocus(canvas, w.toFloat(), h.toFloat(), effectiveFocal)
+                    if (blurEnabled && blurRadius > 0f) drawSharpSubject(canvas, w.toFloat(), h.toFloat(), effectiveFocal, isFluid, pos, idx)
                 } else if (vignetteModeEnabled) {
                     if (dimEnabled && dimIntensity > 0f) drawSubjectFocus(canvas, w.toFloat(), h.toFloat(), PointF(0.5f, 0.5f))
                     if (blurEnabled && blurRadius > 0f) drawSharpSubject(canvas, w.toFloat(), h.toFloat(), PointF(0.5f, 0.5f), isFluid, pos, idx)

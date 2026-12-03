@@ -38,6 +38,9 @@ interface FavoriteDao {
     @Query("SELECT COUNT(*) FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov'))")
     suspend fun getFavoriteCount(target: String, mediaMode: String = "BOTH"): Int
 
+    @Query("SELECT COUNT(*) FROM (SELECT 1 FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) LIMIT :maxLimit)")
+    suspend fun getBoundedFavoriteCount(target: String, mediaMode: String = "BOTH", maxLimit: Int = 50): Int
+
     @Query("SELECT EXISTS(SELECT 1 FROM favorites WHERE uriString = :uriString AND target = :target)")
     suspend fun isFavoriteSync(uriString: String, target: String): Boolean
 
@@ -50,16 +53,19 @@ interface FavoriteDao {
     @Query("SELECT uriString FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY folderUriString ASC, displayName ASC LIMIT 1")
     suspend fun getOrderedFavoriteUriExcludingHistorySubquery(target: String, mediaMode: String = "BOTH"): String?
 
-    @Query("SELECT uriString FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY RANDOM() LIMIT :limit")
+    @Query("SELECT uriString FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = favorites.uriString) LIMIT 1")
+    suspend fun hasAvailableFavorite(target: String, mediaMode: String = "BOTH"): String?
+
+    @Query("SELECT uriString FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = favorites.uriString) ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomFavoriteUrisExcludingHistory(target: String, limit: Int, mediaMode: String = "BOTH"): List<String>
 
     @Query("SELECT DISTINCT folderUriString FROM favorites WHERE target = :target")
     suspend fun getDistinctFavoriteFolders(target: String): List<String>
 
-    @Query("SELECT uriString FROM favorites WHERE target = :target AND folderUriString = :folderUri AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY RANDOM() LIMIT :limit")
+    @Query("SELECT uriString FROM favorites WHERE target = :target AND folderUriString = :folderUri AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = favorites.uriString) ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomFavoriteUrisFromFolderExcludingHistory(target: String, folderUri: String, limit: Int, mediaMode: String = "BOTH"): List<String>
 
-    @Query("SELECT uriString FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY folderUriString ASC, displayName ASC LIMIT :limit")
+    @Query("SELECT uriString FROM favorites WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = favorites.uriString) ORDER BY folderUriString ASC, displayName ASC LIMIT :limit")
     suspend fun getOrderedFavoriteUrisExcludingHistory(target: String, limit: Int, mediaMode: String = "BOTH"): List<String>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -118,6 +124,9 @@ interface ScannedImageDao {
     @Query("SELECT COUNT(*) FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov'))")
     suspend fun getImageCount(target: String, mediaMode: String = "BOTH"): Int
 
+    @Query("SELECT COUNT(*) FROM (SELECT 1 FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) LIMIT :maxLimit)")
+    suspend fun getBoundedImageCount(target: String, mediaMode: String = "BOTH", maxLimit: Int = 50): Int
+
     @Query("SELECT isVideo FROM scanned_images WHERE uriString = :uriString AND target = :target LIMIT 1")
     suspend fun isVideo(uriString: String, target: String): Boolean?
 
@@ -136,16 +145,19 @@ interface ScannedImageDao {
     @Query("SELECT uriString FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY folderUriString ASC, displayName ASC LIMIT 1")
     suspend fun getOrderedUriExcludingHistorySubquery(target: String, mediaMode: String = "BOTH"): String?
 
-    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY RANDOM() LIMIT :limit")
+    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = scanned_images.uriString) LIMIT 1")
+    suspend fun hasAvailableImage(target: String, mediaMode: String = "BOTH"): String?
+
+    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = scanned_images.uriString) ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomUrisExcludingHistory(target: String, limit: Int, mediaMode: String = "BOTH"): List<String>
 
     @Query("SELECT DISTINCT folderUriString FROM scanned_images WHERE target = :target")
     suspend fun getDistinctFolders(target: String): List<String>
 
-    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND folderUriString = :folderUri AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY RANDOM() LIMIT :limit")
+    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND folderUriString = :folderUri AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = scanned_images.uriString) ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomUrisFromFolderExcludingHistory(target: String, folderUri: String, limit: Int, mediaMode: String = "BOTH"): List<String>
 
-    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND uriString NOT IN (SELECT uriString FROM rotation_history WHERE target = :target) ORDER BY folderUriString ASC, displayName ASC LIMIT :limit")
+    @Query("SELECT uriString FROM scanned_images WHERE target = :target AND (:mediaMode = 'BOTH' OR (:mediaMode = 'VIDEO_ONLY' AND (isVideo = 1 OR uriString LIKE '%.mp4' OR uriString LIKE '%.webm' OR uriString LIKE '%.mkv' OR uriString LIKE '%.mov')) OR (:mediaMode = 'PHOTO_ONLY' AND (isVideo = 0 OR isVideo IS NULL) AND uriString NOT LIKE '%.mp4' AND uriString NOT LIKE '%.webm' AND uriString NOT LIKE '%.mkv' AND uriString NOT LIKE '%.mov')) AND NOT EXISTS (SELECT 1 FROM rotation_history rh WHERE rh.target = :target AND rh.uriString = scanned_images.uriString) ORDER BY folderUriString ASC, displayName ASC LIMIT :limit")
     suspend fun getOrderedUrisExcludingHistory(target: String, limit: Int, mediaMode: String = "BOTH"): List<String>
 
     @Query("SELECT focalX, focalY FROM scanned_images WHERE uriString = :uriString AND target = :target LIMIT 1")
@@ -198,6 +210,9 @@ interface BlacklistedDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBlacklist(image: BlacklistedImageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBlacklistAll(images: List<BlacklistedImageEntity>)
 
     @Delete
     suspend fun deleteBlacklist(image: BlacklistedImageEntity)

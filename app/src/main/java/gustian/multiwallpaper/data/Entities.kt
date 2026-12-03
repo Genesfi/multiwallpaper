@@ -5,7 +5,10 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import java.util.*
 
-@Entity(tableName = "folders")
+@Entity(
+    tableName = "folders",
+    indices = [Index(name = "index_folders_target", value = ["target"])]
+)
 data class FolderEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val uriString: String,
@@ -14,7 +17,15 @@ data class FolderEntity(
     val addedTime: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "favorites", primaryKeys = ["uriString", "target"], indices = [Index(value = ["folderUriString", "target"])])
+@Entity(
+    tableName = "favorites",
+    primaryKeys = ["uriString", "target"],
+    indices = [
+        Index(value = ["folderUriString", "target"]),
+        Index(name = "index_favorites_target_folderUriString", value = ["target", "folderUriString"]),
+        Index(name = "index_favorites_target_uriString", value = ["target", "uriString"])
+    ]
+)
 data class FavoriteImageEntity(
     val uriString: String,
     val folderUriString: String,
@@ -26,7 +37,15 @@ data class FavoriteImageEntity(
     val isVideo: Boolean = false
 )
 
-@Entity(tableName = "scanned_images", primaryKeys = ["uriString", "target"], indices = [Index(value = ["folderUriString", "target"])])
+@Entity(
+    tableName = "scanned_images",
+    primaryKeys = ["uriString", "target"],
+    indices = [
+        Index(value = ["folderUriString", "target"]),
+        Index(name = "index_scanned_images_target_folderUriString", value = ["target", "folderUriString"]),
+        Index(name = "index_scanned_images_target_uriString", value = ["target", "uriString"])
+    ]
+)
 data class ScannedImageEntity(
     val uriString: String,
     val folderUriString: String,
