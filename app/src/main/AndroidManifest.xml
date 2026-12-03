@@ -108,6 +108,20 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/media_mode_widget_info" />
         </receiver>
+
+        <receiver
+            android:name=".PresetSwapWidget"
+            android:label="@string/preset_swap_widget_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="gustian.multiwallpaper.ACTION_SWAP_HOME_PRESET" />
+                <action android:name="gustian.multiwallpaper.ACTION_SWAP_LOCK_PRESET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/preset_swap_widget_info" />
+        </receiver>
     </application>
 
 </manifest>

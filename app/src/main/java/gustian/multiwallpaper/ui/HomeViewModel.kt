@@ -1238,6 +1238,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             saveCurrentAsPresetSuspend(name)
             currentPrefs?.edit()?.putString("active_preset_name", name)?.apply()
             _activePresetName.value = name
+            gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
             triggerReload()
             withContext(Dispatchers.Main) {
                 Toast.makeText(getApplication(), "Preset '$name' saved", Toast.LENGTH_SHORT).show()
@@ -1393,6 +1394,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     scanFoldersSync()
                 }
                 triggerReload()
+                gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
             } finally {
                 _isLoadingPreset.value = false
             }
@@ -1811,6 +1813,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     presetDao.deletePreset(preset)
                 }
             }
+            gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
             withContext(Dispatchers.Main) {
                 clearPresetSelection()
             }
@@ -1819,7 +1822,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deletePreset(preset: PresetEntity) {
         viewModelScope.launch {
+            if (_activePresetName.value == preset.name) {
+                _activePresetName.value = null
+                currentPrefs?.edit()?.remove("active_preset_name")?.apply()
+            }
             presetDao.deletePreset(preset)
+            gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
         }
     }
 
@@ -1929,6 +1937,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             val targetName = _settingsTarget.value.name
             currentPrefs?.edit()?.remove("active_preset_name")?.apply()
             _activePresetName.value = null
+            gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
             folderDao.deleteAllFolders(targetName)
             favoriteDao.deleteAllFavorites(targetName)
             withContext(Dispatchers.Main) {

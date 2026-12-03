@@ -1626,7 +1626,8 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                 isWebtoonMode = webtoonViewMode,
                 onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
                 onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
-                onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) }
+                onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+                isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK
             )
         }
     }
@@ -1848,7 +1849,8 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
             onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
-            onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) }
+            onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+            isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK
         )
     }
 
@@ -1863,7 +1865,8 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
             onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
-            onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) }
+            onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+            isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK
         )
     }
 }
@@ -3552,6 +3555,7 @@ private fun SettingsScreen(
                         onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
                         onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
                         onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+                        isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK,
                         onRelease = { img ->
                             viewModel.removeFromHistory(img.uriString)
                         },
@@ -3921,7 +3925,8 @@ fun ImageDetailDialog(
     onDetectSmartCrop: (suspend (WallpaperImg, Boolean) -> Pair<Float, Float>?)? = null,
     onUpdateManualFocal: ((WallpaperImg, Float, Float) -> Unit)? = null,
     onRelease: ((WallpaperImg) -> Unit)? = null,
-    onLoadMore: (() -> Unit)? = null
+    onLoadMore: (() -> Unit)? = null,
+    isLockTarget: Boolean = false
 ) {
     val context = LocalContext.current
     val dialogScope = rememberCoroutineScope()
@@ -4028,11 +4033,16 @@ fun ImageDetailDialog(
     var sliderPosition by remember { mutableFloatStateOf(0f) }
 
     // Smart Crop settings parity with live wallpaper engine (plus immediate in-memory detection cache)
-    val aiPrefs = remember(context) { context.getSharedPreferences("multi_wallpaper_prefs", Context.MODE_PRIVATE) }
-    val aiAdvanced = remember { aiPrefs.getBoolean("ai_advanced_enabled", false) }
-    val aiZoomSlack = remember { if (aiAdvanced) aiPrefs.getFloat("ai_zoom_slack", 1.45f) else 1.45f }
-    val aiSensX = remember { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_x", 0.9f) else 0.9f }
-    val aiSensY = remember { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_y", 0.4f) else 0.4f }
+    val aiPrefs = remember(context, isLockTarget) {
+        context.getSharedPreferences(
+            if (isLockTarget) "multi_wallpaper_prefs_lock" else "multi_wallpaper_prefs",
+            Context.MODE_PRIVATE
+        )
+    }
+    val aiAdvanced = remember(aiPrefs, isLockTarget) { aiPrefs.getBoolean("ai_advanced_enabled", false) }
+    val aiZoomSlack = remember(aiPrefs, aiAdvanced, isLockTarget) { if (aiAdvanced) aiPrefs.getFloat("ai_zoom_slack", 1.45f) else 1.45f }
+    val aiSensX = remember(aiPrefs, aiAdvanced, isLockTarget) { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_x", 0.9f) else 0.9f }
+    val aiSensY = remember(aiPrefs, aiAdvanced, isLockTarget) { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_y", 0.4f) else 0.4f }
     val detectedFocalCache = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
 
     // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
@@ -4315,22 +4325,17 @@ fun ImageDetailDialog(
                                 ?: if (img.focalX != null && img.focalY != null) (img.focalX to img.focalY) else null
                             val isActivelyEditingThisPage = isSmartPreview && isEditingFocus && page == pagerState.currentPage
                             val smartZoom = maxOf(1.1f, aiZoomSlack)
-                            val smartScale = remember(isSmartPreview, isActivelyEditingThisPage, resolvedFocal, smartZoom) {
-                                when {
-                                    isActivelyEditingThisPage -> ContentScale.Fit
-                                    isSmartPreview && resolvedFocal != null -> object : ContentScale {
-                                        override fun computeScaleFactor(srcSize: androidx.compose.ui.geometry.Size, dstSize: androidx.compose.ui.geometry.Size): ScaleFactor {
-                                            val sBase = maxOf(dstSize.width / srcSize.width, dstSize.height / srcSize.height)
-                                            val s = sBase * smartZoom
-                                            return ScaleFactor(s, s)
-                                        }
+                            val previewZoomScale = remember(smartZoom) {
+                                object : ContentScale {
+                                    override fun computeScaleFactor(srcSize: androidx.compose.ui.geometry.Size, dstSize: androidx.compose.ui.geometry.Size): ScaleFactor {
+                                        val sBase = maxOf(dstSize.width / srcSize.width, dstSize.height / srcSize.height)
+                                        val s = sBase * smartZoom
+                                        return ScaleFactor(s, s)
                                     }
-                                    isSmartPreview -> ContentScale.Crop
-                                    else -> ContentScale.Fit
                                 }
                             }
-                            val smartAlignment = remember(isSmartPreview, isActivelyEditingThisPage, resolvedFocal, aiSensX, aiSensY) {
-                                if (isSmartPreview && !isActivelyEditingThisPage && resolvedFocal != null) {
+                            val previewCropAlignment = remember(resolvedFocal, aiSensX, aiSensY) {
+                                if (resolvedFocal != null) {
                                     val fx = resolvedFocal.first.coerceIn(0f, 1f)
                                     val fy = resolvedFocal.second.coerceIn(0f, 1f)
                                     Alignment { size, space, _ ->
@@ -4348,6 +4353,21 @@ fun ImageDetailDialog(
                                             .coerceIn((space.height - size.height).toFloat().coerceAtMost(0f), 0f)
                                         IntOffset(cX.roundToInt(), cY.roundToInt())
                                     }
+                                } else {
+                                    Alignment.Center
+                                }
+                            }
+                            val smartScale = remember(isSmartPreview, isActivelyEditingThisPage, resolvedFocal, previewZoomScale) {
+                                when {
+                                    isActivelyEditingThisPage -> ContentScale.Fit
+                                    isSmartPreview && resolvedFocal != null -> previewZoomScale
+                                    isSmartPreview -> ContentScale.Crop
+                                    else -> ContentScale.Fit
+                                }
+                            }
+                            val smartAlignment = remember(isSmartPreview, isActivelyEditingThisPage, previewCropAlignment) {
+                                if (isSmartPreview && !isActivelyEditingThisPage) {
+                                    previewCropAlignment
                                 } else {
                                     Alignment.Center
                                 }
@@ -4440,6 +4460,46 @@ fun ImageDetailDialog(
                                                 .size(10.dp)
                                                 .background(Color.White, CircleShape)
                                                 .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                                        )
+                                    }
+                                }
+
+                                // Live Picture-in-Picture phone-aspect crop preview updating in real time while adjusting focus
+                                val pipAspect = (boxW / boxH).coerceIn(0.40f, 0.75f)
+                                val pipWidthDp = 84.dp
+                                val pipHeightDp = (84f / pipAspect).dp
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .statusBarsPadding()
+                                        .padding(top = 64.dp, end = 14.dp)
+                                        .size(width = pipWidthDp, height = pipHeightDp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.Black)
+                                        .border(1.5.dp, Color.White.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                                ) {
+                                    AsyncImage(
+                                        model = Uri.parse(img.uriString),
+                                        contentDescription = "Live Crop Preview",
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clipToBounds(),
+                                        alignment = previewCropAlignment,
+                                        contentScale = if (resolvedFocal != null) previewZoomScale else ContentScale.Crop
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(bottom = 5.dp)
+                                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "PREVIEW",
+                                            color = Color.White,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.6.sp
                                         )
                                     }
                                 }

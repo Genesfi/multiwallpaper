@@ -119,10 +119,23 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         if (scheduleReloadReceiver == null) {
             scheduleReloadReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    synchronized(engines) { engines.forEach { it.checkSchedules() } }
+                    if (intent?.action == "gustian.multiwallpaper.PRESET_SWAPPED") {
+                        val target = intent.getStringExtra("target")
+                        synchronized(engines) {
+                            engines.forEach { engine ->
+                                if (target == null || engine.engineTarget == target) {
+                                    engine.reloadAfterPresetSwap()
+                                }
+                            }
+                        }
+                    } else {
+                        synchronized(engines) { engines.forEach { it.checkSchedules() } }
+                    }
                 }
             }
-            val filter = IntentFilter("gustian.multiwallpaper.RELOAD_SCHEDULES")
+            val filter = IntentFilter("gustian.multiwallpaper.RELOAD_SCHEDULES").apply {
+                addAction("gustian.multiwallpaper.PRESET_SWAPPED")
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(scheduleReloadReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
@@ -286,12 +299,28 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         @Volatile private var lastNotifiedColors: WallpaperColors? = null
         private var lastNotifiedColorUri: String? = null
         private var colorComputeJob: Job? = null
-        private val colorNotifyRunnable = Runnable { computeAndNotifyColorsForCurrentPage() }
+        private var lastColorNotifyTime = 0L
+        private val colorNotifyRunnable = Runnable {
+            lastColorNotifyTime = android.os.SystemClock.elapsedRealtime()
+            computeAndNotifyColorsForCurrentPage()
+        }
 
-        private fun scheduleWallpaperColorUpdate(delayMs: Long = 250L) {
+        val engineTarget: String
+            get() = if (prefsName.contains("lock")) "LOCK" else "HOME"
+
+        fun reloadAfterPresetSwap() {
+            updateSettings()
+            loadWallpapersForPages()
+            rotateWallpapers()
+        }
+
+        private fun scheduleWallpaperColorUpdate(delayMs: Long = 1050L) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return
+            val elapsed = android.os.SystemClock.elapsedRealtime() - lastColorNotifyTime
+            val minRemaining = (1100L - elapsed).coerceAtLeast(0L)
+            val safeDelay = maxOf(delayMs.coerceAtLeast(1050L), minRemaining)
             handler.removeCallbacks(colorNotifyRunnable)
-            handler.postDelayed(colorNotifyRunnable, delayMs)
+            handler.postDelayed(colorNotifyRunnable, safeDelay)
         }
 
         private fun buildTinyColorBitmapForPage(targetIdx: Int): Bitmap? {
@@ -505,6 +534,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             if (preset != null) {
                                 loadPresetToService(preset)
                                 prefs.edit().putString("active_preset_name", preset.name).apply()
+                                PresetSwapWidget.updateAllWidgets(applicationContext)
                             }
                         }
                     }
@@ -522,6 +552,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
                             val originalName = prefs.getString("original_preset_name", null)
                             prefs.edit().putString("active_preset_name", originalName).remove("original_preset_name").apply()
+                            PresetSwapWidget.updateAllWidgets(applicationContext)
 
                             // 3. CLEANUP: Delete the backup after successful restore.
                             // This allows the next schedule to create a fresh backup.
@@ -945,7 +976,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
 
             startExoPlayerPlayback(videoUriString)
-            scheduleWallpaperColorUpdate(350L)
+            scheduleWallpaperColorUpdate(1050L)
         }
 
         private fun switchToVideoPage(targetIndex: Int) {
@@ -1687,7 +1718,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             
                             needsNodeUpdate = true
                             animateSwipeCompletion()
-                            scheduleWallpaperColorUpdate(300L)
+                            scheduleWallpaperColorUpdate(1050L)
                             // Only spawn neighbor gap repair when current page or immediate +/-1 neighbors actually have a gap
                             val hasNeighborGap = synchronized(bitmapLock) {
                                 val prevP = (manualPageIndex - 1 + detectedPages) % detectedPages
@@ -1910,7 +1941,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
                 val imgName = currentUri.substringAfterLast("/")
                 WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName" }
-                scheduleWallpaperColorUpdate(300L)
+                scheduleWallpaperColorUpdate(1050L)
             }
             return true
         }
@@ -2444,7 +2475,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
                             needsOtherPagesRefresh = detectedPages > 1
                             scheduleRotation()
-                            scheduleWallpaperColorUpdate(200L)
+                            scheduleWallpaperColorUpdate(1050L)
                             preloadNextWallpaper()
                             refreshImmediateNeighbors()
                         }
@@ -2985,7 +3016,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             
                             needsOtherPagesRefresh = detectedPages > 1
                             scheduleRotation()
-                            scheduleWallpaperColorUpdate(200L)
+                            scheduleWallpaperColorUpdate(1050L)
                             preloadNextWallpaper()
                             refreshImmediateNeighbors()
                             if (focal == null && swappedSpan == 1 && smartCropEnabled) {
@@ -3069,7 +3100,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         // Successfully loaded and swapped
                         if (isLoading) isLoading = false
                         needsNodeUpdate = true
-                        scheduleWallpaperColorUpdate(100L)
+                        scheduleWallpaperColorUpdate(1050L)
                     } else {
                         Log.w("MW_DEBUG", "[$prefsName] Transition FINISHED but nextBitmap is missing. Cleaning up old bitmap to prevent snap-back.")
                         // SNAP-BACK FIX: Recycle old bitmap so it doesn't reappear while waiting for rotation job
@@ -3309,7 +3340,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 scheduleAsyncFocalDetection(manualPageIndex, firstBitmap, visibleUri, delayMs = 0L)
                             }
                             addToHistory(visibleUri)
-                            scheduleWallpaperColorUpdate(150L)
+                            scheduleWallpaperColorUpdate(1050L)
                         }
                     }
                     // SHOW CURRENT IMAGES IMMEDIATELY
