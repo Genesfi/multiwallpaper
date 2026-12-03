@@ -28,10 +28,20 @@
             android:orientation="horizontal">
 
             <ImageView
+                android:id="@+id/iv_home_icon"
                 android:layout_width="13dp"
                 android:layout_height="13dp"
                 android:contentDescription="Home"
                 android:src="@drawable/ic_widget_home" />
+
+            <ProgressBar
+                android:id="@+id/pb_home_loading"
+                style="?android:attr/progressBarStyleSmall"
+                android:layout_width="13dp"
+                android:layout_height="13dp"
+                android:indeterminate="true"
+                android:indeterminateTint="#FFFFFF"
+                android:visibility="gone" />
 
             <TextView
                 android:layout_width="wrap_content"
@@ -85,10 +95,20 @@
             android:orientation="horizontal">
 
             <ImageView
+                android:id="@+id/iv_lock_icon"
                 android:layout_width="13dp"
                 android:layout_height="13dp"
                 android:contentDescription="Lock"
                 android:src="@drawable/ic_widget_lock" />
+
+            <ProgressBar
+                android:id="@+id/pb_lock_loading"
+                style="?android:attr/progressBarStyleSmall"
+                android:layout_width="13dp"
+                android:layout_height="13dp"
+                android:indeterminate="true"
+                android:indeterminateTint="#FFFFFF"
+                android:visibility="gone" />
 
             <TextView
                 android:layout_width="wrap_content"
