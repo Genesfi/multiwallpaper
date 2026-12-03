@@ -155,6 +155,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         .debounce(400)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
+    private val _isGalleryLoading = MutableStateFlow(true)
+    val isGalleryLoading: StateFlow<Boolean> = _isGalleryLoading.asStateFlow()
+    @Volatile private var hasLoadedScannedFromDb = false
+
     val groupedGalleryImages: StateFlow<List<Pair<String, List<WallpaperImg>>>> = combine(
         scannedImages,
         gallerySortType,
@@ -162,37 +166,34 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         debouncedSearchQuery,
         galleryMediaFilter
     ) { images, sortType, sortOrder, query, mediaFilter ->
+        _isGalleryLoading.value = true
+        val folderNames = HashMap<String, String>()
+        fun resolveFolderName(uriStr: String): String = folderNames.getOrPut(uriStr) {
+            try {
+                val uri = Uri.parse(uriStr)
+                if (uri.scheme == "file") java.io.File(uri.path ?: "").name
+                else Uri.decode(uriStr).split("/").lastOrNull { it.isNotBlank() } ?: "Folder"
+            } catch (_: Exception) { "Folder" }
+        }
+
         val byMedia = when (mediaFilter) {
             "PHOTO" -> images.filter { !it.isVideo }
             "VIDEO" -> images.filter { it.isVideo }
             else -> images
         }
-        val filtered = if (query.isBlank()) byMedia 
-                       else {
-                           val q = query.trim()
-                           byMedia.filter { img ->
-                               val folderName = try {
-                                   val uri = Uri.parse(img.folderUriString)
-                                   if (uri.scheme == "file") java.io.File(uri.path ?: "").name 
-                                   else Uri.decode(img.folderUriString).split("/").lastOrNull { it.isNotBlank() } ?: "Folder"
-                               } catch (e: Exception) { "Folder" }
+        val filtered = if (query.isBlank()) byMedia
+        else {
+            val q = query.trim()
+            byMedia.filter { img ->
+                img.displayName.contains(q, ignoreCase = true) ||
+                    resolveFolderName(img.folderUriString).contains(q, ignoreCase = true)
+            }
+        }
 
-                               img.displayName.contains(q, ignoreCase = true) || 
-                               folderName.contains(q, ignoreCase = true)
-                           }
-                       }
-        
         val groups = filtered.groupBy { it.folderUriString }
         val sortedList = when (sortType) {
             "NAME" -> {
-                // Pre-calculate folder names for sorting to avoid repetitive Uri parsing
-                val folderNames = groups.keys.associateWith { uriStr ->
-                    try {
-                        val uri = Uri.parse(uriStr)
-                        if (uri.scheme == "file") java.io.File(uri.path ?: "").name 
-                        else Uri.decode(uriStr).split("/").lastOrNull() ?: "Folder"
-                    } catch (e: Exception) { "Folder" }
-                }
+                groups.keys.forEach { resolveFolderName(it) }
                 groups.entries.toList().let { list ->
                     if (sortOrder == "DESC") list.sortedByDescending { folderNames[it.key] ?: "" }
                     else list.sortedBy { folderNames[it.key] ?: "" }
@@ -208,9 +209,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
             else -> groups.entries.toList()
         }
-        sortedList.map { it.key to it.value } // Return List<Pair<String, List<WallpaperImg>>>
+        val result = sortedList.map { it.key to it.value }
+        if (hasLoadedScannedFromDb) {
+            _isGalleryLoading.value = false
+        }
+        result
     }.flowOn(Dispatchers.Default)
-     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+     .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private val _activePresetName = MutableStateFlow<String?>(null)
     val activePresetName = _activePresetName.asStateFlow()
@@ -356,6 +361,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSettingsTarget(target: SettingTarget) {
         currentPrefs?.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        hasLoadedScannedFromDb = false
+        _isGalleryLoading.value = true
         _settingsTarget.value = target
         val prefsName = if (target == SettingTarget.HOME) "multi_wallpaper_prefs" else "multi_wallpaper_prefs_lock"
         Log.d("MultiWallpaper", "ViewModel setSettingsTarget: $target using $prefsName")
@@ -519,6 +526,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isUiVisible = MutableStateFlow(true)
 
     fun setUiVisible(visible: Boolean) {
+        if (visible && _scannedImages.value.isEmpty()) {
+            _isGalleryLoading.value = true
+        }
         _isUiVisible.value = visible
     }
 
@@ -554,7 +564,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+                hasLoadedScannedFromDb = true
                 _scannedImages.value = images
+                if (images.isEmpty()) _isGalleryLoading.value = false
                 if (currentPrefs?.getInt("total_scanned_count", -1) != images.size) {
                     currentPrefs?.edit()?.putInt("total_scanned_count", images.size)?.apply()
                 }
@@ -1258,11 +1270,23 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _webtoonViewMode.value = enabled
     }
 
-    suspend fun detectSmartCropForImage(uriString: String): Pair<Float, Float>? {
+    suspend fun detectSmartCropForImage(uriString: String, forceRefresh: Boolean = false): Pair<Float, Float>? {
         val targetName = _settingsTarget.value.name
-        val focal = SmartCropEngine.detectFocalPointFromUri(uriString, targetName, getApplication(), viewModelScope)
-            ?: return null
+        val focal = SmartCropEngine.detectFocalPointFromUri(
+            uriString = uriString,
+            targetName = targetName,
+            context = getApplication(),
+            scope = viewModelScope,
+            forceRefresh = forceRefresh
+        ) ?: return null
         return focal.x to focal.y
+    }
+
+    fun updateManualFocalPoint(uriString: String, x: Float, y: Float) {
+        val targetName = _settingsTarget.value.name
+        viewModelScope.launch(Dispatchers.IO) {
+            SmartCropEngine.saveManualFocalPoint(uriString, targetName, x, y, getApplication())
+        }
     }
 
     fun setGallerySearchQuery(query: String) {

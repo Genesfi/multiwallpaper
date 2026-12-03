@@ -22,6 +22,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -1296,13 +1297,13 @@ fun GalleryScreen(viewModel: HomeViewModel) {
     val settingsTarget by viewModel.settingsTarget.collectAsState()
     val allGrouped by viewModel.groupedGalleryImages.collectAsState()
     val isScanning by viewModel.isScanning.collectAsState()
+    val isGalleryLoading by viewModel.isGalleryLoading.collectAsState()
     val selectedUris by viewModel.selectedGalleryUris.collectAsState()
     val selectedFolderUris by viewModel.selectedGalleryFolderUris.collectAsState()
     val searchQuery by viewModel.gallerySearchQuery.collectAsState()
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
 
     var viewerOpenIndex by remember { mutableStateOf<Int?>(null) }
-    val allFlattenedImgs = remember(allGrouped) { allGrouped.flatMap { it.second } }
     
     var currentPage by remember { mutableIntStateOf(1) }
     val itemsPerPage = 20
@@ -1340,13 +1341,34 @@ fun GalleryScreen(viewModel: HomeViewModel) {
             onTargetSelected = { viewModel.setSettingsTarget(it) }
         )
 
-        if (isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (isScanning || isGalleryLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            if (allGrouped.isEmpty() && (isGalleryLoading || isScanning)) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        text = if (isScanning) "Scanning library..." else "Loading gallery...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else if (allGrouped.isEmpty()) {
+                Text(
+                    text = if (searchQuery.isNotBlank()) "No matches for \"$searchQuery\"" else "No media found",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else {
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
@@ -1460,9 +1482,19 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                         onClick = { 
                                             if (selectedUris.isNotEmpty()) viewModel.toggleGalleryUriSelection(img.uriString) 
                                             else {
-                                                val exact = allFlattenedImgs.indexOfFirst { it.uriString == img.uriString && it.folderUriString == uri }
-                                                val targetIdx = if (exact != -1) exact else allFlattenedImgs.indexOfFirst { it.uriString == img.uriString }
-                                                if (targetIdx != -1) viewerOpenIndex = targetIdx
+                                                var offset = 0
+                                                var foundIdx = -1
+                                                for ((fUri, fImgs) in allGrouped) {
+                                                    if (fUri == uri) {
+                                                        val local = fImgs.indexOfFirst { it.uriString == img.uriString }
+                                                        if (local != -1) {
+                                                            foundIdx = offset + local
+                                                            break
+                                                        }
+                                                    }
+                                                    offset += fImgs.size
+                                                }
+                                                if (foundIdx != -1) viewerOpenIndex = foundIdx
                                             }
                                         }, 
                                         onLongClick = { viewModel.toggleGalleryUriSelection(img.uriString) }
@@ -1507,6 +1539,7 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                         }
                     }
                 }
+            }
             }
             }
 
@@ -1579,19 +1612,23 @@ fun GalleryScreen(viewModel: HomeViewModel) {
         }
     }
     
-    if (viewerOpenIndex != null && allFlattenedImgs.isNotEmpty()) {
-        ImageDetailDialog(
-            images = allFlattenedImgs,
-            initialIndex = viewerOpenIndex!!.coerceIn(0, allFlattenedImgs.size - 1),
-            onDismiss = { viewerOpenIndex = null },
-            onToggleFavorite = { viewModel.toggleFavorite(it) },
-            onBlacklist = { img ->
-                viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
-            },
-            isWebtoonMode = webtoonViewMode,
-            onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
-            onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
-        )
+    if (viewerOpenIndex != null && allGrouped.isNotEmpty()) {
+        val allFlattenedImgs = remember(allGrouped) { allGrouped.flatMap { it.second } }
+        if (allFlattenedImgs.isNotEmpty()) {
+            ImageDetailDialog(
+                images = allFlattenedImgs,
+                initialIndex = viewerOpenIndex!!.coerceIn(0, allFlattenedImgs.size - 1),
+                onDismiss = { viewerOpenIndex = null },
+                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                onBlacklist = { img ->
+                    viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
+                },
+                isWebtoonMode = webtoonViewMode,
+                onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
+                onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
+                onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) }
+            )
+        }
     }
 
     if (showJumpDialog) {
@@ -1810,7 +1847,8 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             },
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
-            onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
+            onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
+            onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) }
         )
     }
 
@@ -1824,7 +1862,8 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             onBlacklist = null,
             isWebtoonMode = webtoonViewMode,
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
-            onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) }
+            onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
+            onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) }
         )
     }
 }
@@ -3511,7 +3550,8 @@ private fun SettingsScreen(
                         },
                         isWebtoonMode = webtoonViewMode,
                         onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
-                        onDetectSmartCrop = { viewModel.detectSmartCropForImage(it.uriString) },
+                        onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
+                        onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
                         onRelease = { img ->
                             viewModel.removeFromHistory(img.uriString)
                         },
@@ -3878,7 +3918,8 @@ fun ImageDetailDialog(
     onBlacklist: ((WallpaperImg) -> Unit)? = null,
     isWebtoonMode: Boolean = false,
     onToggleWebtoonMode: (() -> Unit)? = null,
-    onDetectSmartCrop: (suspend (WallpaperImg) -> Pair<Float, Float>?)? = null,
+    onDetectSmartCrop: (suspend (WallpaperImg, Boolean) -> Pair<Float, Float>?)? = null,
+    onUpdateManualFocal: ((WallpaperImg, Float, Float) -> Unit)? = null,
     onRelease: ((WallpaperImg) -> Unit)? = null,
     onLoadMore: (() -> Unit)? = null
 ) {
@@ -3966,7 +4007,13 @@ fun ImageDetailDialog(
     
     // Smart Preview state
     var isSmartPreview by remember { mutableStateOf(false) }
+    var isEditingFocus by remember { mutableStateOf(false) }
+    var isRedetectingAi by remember { mutableStateOf(false) }
     var showLocationDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isSmartPreview) {
+        if (!isSmartPreview) isEditingFocus = false
+    }
 
     // UI visibility state - tapping toggles controls for a 100% clean full-screen preview
     var isUiVisible by remember { mutableStateOf(true) }
@@ -3991,11 +4038,12 @@ fun ImageDetailDialog(
     // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
     val activeImgForAi = visibleImages.getOrNull(currentIndex)
     LaunchedEffect(activeImgForAi?.uriString) {
+        isEditingFocus = false
         if (activeImgForAi != null && !activeImgForAi.isVideo) {
             val hasCoords = (activeImgForAi.focalX != null && activeImgForAi.focalY != null) ||
                 detectedFocalCache.containsKey(activeImgForAi.uriString)
             if (!hasCoords) {
-                val detected = onDetectSmartCrop?.invoke(activeImgForAi)
+                val detected = onDetectSmartCrop?.invoke(activeImgForAi, false)
                 if (detected != null) {
                     detectedFocalCache[activeImgForAi.uriString] = detected
                 }
@@ -4064,34 +4112,38 @@ fun ImageDetailDialog(
                 .fillMaxSize()
                 .onSizeChanged { containerSize = it }
                 .background(Color.Black)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onTap = { isUiVisible = !isUiVisible },
-                        onDoubleTap = {
-                            if (scale > 1.1f) {
-                                scale = 1f
-                                offset = Offset.Zero
+                .pointerInput(isEditingFocus) {
+                    if (!isEditingFocus) {
+                        detectTapGestures(
+                            onTap = { isUiVisible = !isUiVisible },
+                            onDoubleTap = {
+                                if (scale > 1.1f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                } else {
+                                    scale = 2.5f
+                                    offset = Offset.Zero
+                                }
+                            }
+                        )
+                    }
+                }
+                .pointerInput(isEditingFocus) {
+                    if (!isEditingFocus) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 5f)
+                            scale = newScale
+                            if (newScale > 1f && containerSize.width > 0 && containerSize.height > 0) {
+                                val maxX = (containerSize.width / 2f) * (newScale - 1f)
+                                val maxY = (containerSize.height / 2f) * (newScale - 1f)
+                                val newOffset = offset + pan
+                                offset = Offset(
+                                    x = newOffset.x.coerceIn(-maxX, maxX),
+                                    y = newOffset.y.coerceIn(-maxY, maxY)
+                                )
                             } else {
-                                scale = 2.5f
                                 offset = Offset.Zero
                             }
-                        }
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val newScale = (scale * zoom).coerceIn(1f, 5f)
-                        scale = newScale
-                        if (newScale > 1f && containerSize.width > 0 && containerSize.height > 0) {
-                            val maxX = (containerSize.width / 2f) * (newScale - 1f)
-                            val maxY = (containerSize.height / 2f) * (newScale - 1f)
-                            val newOffset = offset + pan
-                            offset = Offset(
-                                x = newOffset.x.coerceIn(-maxX, maxX),
-                                y = newOffset.y.coerceIn(-maxY, maxY)
-                            )
-                        } else {
-                            offset = Offset.Zero
                         }
                     }
                 }
@@ -4111,7 +4163,7 @@ fun ImageDetailDialog(
                         state = webtoonListState,
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(0.dp),
-                        userScrollEnabled = scale <= 1.05f
+                        userScrollEnabled = scale <= 1.05f && !isEditingFocus
                     ) {
                         itemsIndexed(visibleImages, key = { _, item -> item.uriString }) { page, itemImg ->
                             val isFadingOut = fadingOutUri == itemImg.uriString
@@ -4193,7 +4245,7 @@ fun ImageDetailDialog(
                         .fillMaxSize()
                         .clipToBounds(),
                     pageSpacing = 16.dp,
-                    userScrollEnabled = scale <= 1.05f,
+                    userScrollEnabled = scale <= 1.05f && !isEditingFocus,
                     beyondViewportPageCount = 1,
                     key = { p -> visibleImages.getOrNull(p)?.uriString ?: "p_$p" }
                 ) { page ->
@@ -4242,40 +4294,43 @@ fun ImageDetailDialog(
                             )
                         }
                     } else {
-                        Box(
+                        BoxWithConstraints(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .clipToBounds()
                                 .graphicsLayer {
                                     val isCurrentPage = page == pagerState.currentPage
-                                    scaleX = (if (isCurrentPage) animatedScale else 1f) * pageFadeScale
-                                    scaleY = (if (isCurrentPage) animatedScale else 1f) * pageFadeScale
-                                    translationX = if (isCurrentPage) animatedOffsetX else 0f
-                                    translationY = if (isCurrentPage) animatedOffsetY else 0f
+                                    scaleX = (if (isCurrentPage && !isEditingFocus) animatedScale else 1f) * pageFadeScale
+                                    scaleY = (if (isCurrentPage && !isEditingFocus) animatedScale else 1f) * pageFadeScale
+                                    translationX = if (isCurrentPage && !isEditingFocus) animatedOffsetX else 0f
+                                    translationY = if (isCurrentPage && !isEditingFocus) animatedOffsetY else 0f
                                     alpha = pageFadeAlpha
                                 },
                             contentAlignment = Alignment.Center
                         ) {
+                            var intrinsicImgSize by remember(img.uriString) {
+                                mutableStateOf<androidx.compose.ui.geometry.Size?>(null)
+                            }
                             val resolvedFocal = detectedFocalCache[img.uriString]
                                 ?: if (img.focalX != null && img.focalY != null) (img.focalX to img.focalY) else null
+                            val isActivelyEditingThisPage = isSmartPreview && isEditingFocus && page == pagerState.currentPage
                             val smartZoom = maxOf(1.1f, aiZoomSlack)
-                            val smartScale = remember(isSmartPreview, resolvedFocal, smartZoom) {
-                                if (isSmartPreview && resolvedFocal != null) {
-                                    object : ContentScale {
+                            val smartScale = remember(isSmartPreview, isActivelyEditingThisPage, resolvedFocal, smartZoom) {
+                                when {
+                                    isActivelyEditingThisPage -> ContentScale.Fit
+                                    isSmartPreview && resolvedFocal != null -> object : ContentScale {
                                         override fun computeScaleFactor(srcSize: androidx.compose.ui.geometry.Size, dstSize: androidx.compose.ui.geometry.Size): ScaleFactor {
                                             val sBase = maxOf(dstSize.width / srcSize.width, dstSize.height / srcSize.height)
                                             val s = sBase * smartZoom
                                             return ScaleFactor(s, s)
                                         }
                                     }
-                                } else if (isSmartPreview) {
-                                    ContentScale.Crop
-                                } else {
-                                    ContentScale.Fit
+                                    isSmartPreview -> ContentScale.Crop
+                                    else -> ContentScale.Fit
                                 }
                             }
-                            val smartAlignment = remember(isSmartPreview, resolvedFocal, aiSensX, aiSensY) {
-                                if (isSmartPreview && resolvedFocal != null) {
+                            val smartAlignment = remember(isSmartPreview, isActivelyEditingThisPage, resolvedFocal, aiSensX, aiSensY) {
+                                if (isSmartPreview && !isActivelyEditingThisPage && resolvedFocal != null) {
                                     val fx = resolvedFocal.first.coerceIn(0f, 1f)
                                     val fy = resolvedFocal.second.coerceIn(0f, 1f)
                                     Alignment { size, space, _ ->
@@ -4305,8 +4360,90 @@ fun ImageDetailDialog(
                                     .fillMaxSize()
                                     .clipToBounds(),
                                 alignment = smartAlignment,
-                                contentScale = smartScale
+                                contentScale = smartScale,
+                                onSuccess = { state ->
+                                    intrinsicImgSize = state.painter.intrinsicSize
+                                }
                             )
+
+                            if (isActivelyEditingThisPage) {
+                                val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                                val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                                val sz = intrinsicImgSize
+                                val (drawnLeft, drawnTop, drawnW, drawnH) = if (sz != null && sz.width > 0f && sz.height > 0f) {
+                                    val fitScale = minOf(boxW / sz.width, boxH / sz.height)
+                                    val dw = (sz.width * fitScale).coerceAtLeast(1f)
+                                    val dh = (sz.height * fitScale).coerceAtLeast(1f)
+                                    listOf((boxW - dw) / 2f, (boxH - dh) / 2f, dw, dh)
+                                } else {
+                                    listOf(0f, 0f, boxW, boxH)
+                                }
+                                val activeFx = (resolvedFocal?.first ?: 0.5f).coerceIn(0.05f, 0.95f)
+                                val activeFy = (resolvedFocal?.second ?: 0.4f).coerceIn(0.05f, 0.95f)
+                                val density = androidx.compose.ui.platform.LocalDensity.current
+                                val reticleRadiusPx = with(density) { 22.dp.toPx() }
+                                val dotX = drawnLeft + activeFx * drawnW
+                                val dotY = drawnTop + activeFy * drawnH
+
+                                var currentDragPt by remember(img.uriString) { mutableStateOf(Offset(dotX, dotY)) }
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(img.uriString, drawnLeft, drawnTop, drawnW, drawnH) {
+                                            detectTapGestures { pos ->
+                                                val fx = ((pos.x - drawnLeft) / drawnW).coerceIn(0.05f, 0.95f)
+                                                val fy = ((pos.y - drawnTop) / drawnH).coerceIn(0.05f, 0.95f)
+                                                detectedFocalCache[img.uriString] = fx to fy
+                                                onUpdateManualFocal?.invoke(img, fx, fy)
+                                            }
+                                        }
+                                        .pointerInput(img.uriString, drawnLeft, drawnTop, drawnW, drawnH) {
+                                            detectDragGestures(
+                                                onDragStart = { start ->
+                                                    currentDragPt = start
+                                                    val fx = ((start.x - drawnLeft) / drawnW).coerceIn(0.05f, 0.95f)
+                                                    val fy = ((start.y - drawnTop) / drawnH).coerceIn(0.05f, 0.95f)
+                                                    detectedFocalCache[img.uriString] = fx to fy
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    currentDragPt += dragAmount
+                                                    val fx = ((currentDragPt.x - drawnLeft) / drawnW).coerceIn(0.05f, 0.95f)
+                                                    val fy = ((currentDragPt.y - drawnTop) / drawnH).coerceIn(0.05f, 0.95f)
+                                                    detectedFocalCache[img.uriString] = fx to fy
+                                                },
+                                                onDragEnd = {
+                                                    val finalPt = detectedFocalCache[img.uriString]
+                                                    if (finalPt != null) {
+                                                        onUpdateManualFocal?.invoke(img, finalPt.first, finalPt.second)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .offset {
+                                                IntOffset(
+                                                    (dotX - reticleRadiusPx).roundToInt(),
+                                                    (dotY - reticleRadiusPx).roundToInt()
+                                                )
+                                            }
+                                            .size(44.dp)
+                                            .background(Color.Black.copy(alpha = 0.35f), CircleShape)
+                                            .border(2.dp, MaterialTheme.colorScheme.primary, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .background(Color.White, CircleShape)
+                                                .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4315,8 +4452,8 @@ fun ImageDetailDialog(
             val img = visibleImages.getOrNull(currentIndex)
             
             if (img != null) {
-                // Navigation Overlays (Arrows) - Only in Slide mode when not zoomed and UI is visible
-                if (!isWebtoonMode && scale <= 1.05f) {
+                // Navigation Overlays (Arrows) - Only in Slide mode when not zoomed/editing and UI is visible
+                if (!isWebtoonMode && scale <= 1.05f && !isEditingFocus) {
                     AnimatedVisibility(
                         visible = isUiVisible,
                         enter = fadeIn(),
@@ -4553,6 +4690,118 @@ fun ImageDetailDialog(
                             .padding(top = 16.dp, bottom = 76.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        // AI Fit Controls (Re-detect AI + Manual Focus Adjustment)
+                        if (!img.isVideo && isSmartPreview) {
+                            val activeFocal = detectedFocalCache[img.uriString]
+                                ?: if (img.focalX != null && img.focalY != null) (img.focalX to img.focalY) else null
+                            if (isEditingFocus) {
+                                val pctX = ((activeFocal?.first ?: 0.5f) * 100f).roundToInt()
+                                val pctY = ((activeFocal?.second ?: 0.4f) * 100f).roundToInt()
+                                Text(
+                                    text = "Tap or drag focal point • $pctX%, $pctY%",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(bottom = 6.dp)
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.65f),
+                                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                                modifier = Modifier.padding(bottom = 12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable(enabled = !isRedetectingAi) {
+                                                dialogScope.launch {
+                                                    isRedetectingAi = true
+                                                    isEditingFocus = false
+                                                    try {
+                                                        val refreshed = onDetectSmartCrop?.invoke(img, true)
+                                                        if (refreshed != null) {
+                                                            detectedFocalCache[img.uriString] = refreshed
+                                                        }
+                                                    } finally {
+                                                        isRedetectingAi = false
+                                                    }
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        if (isRedetectingAi) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Default.Refresh,
+                                                contentDescription = "Re-detect AI",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (isRedetectingAi) "Detecting..." else "Re-detect AI",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(16.dp)
+                                            .background(Color.White.copy(alpha = 0.22f))
+                                    )
+
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (isEditingFocus) MaterialTheme.colorScheme.primary
+                                                else Color.Transparent
+                                            )
+                                            .clickable {
+                                                if (isWebtoonMode) {
+                                                    onToggleWebtoonMode?.invoke()
+                                                    isEditingFocus = true
+                                                } else {
+                                                    isEditingFocus = !isEditingFocus
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            if (isEditingFocus) Icons.Default.Check else Icons.Default.CenterFocusStrong,
+                                            contentDescription = if (isEditingFocus) "Done adjusting focus" else "Adjust Focus",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = if (isEditingFocus) "Done" else "Adjust Focus",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Seek Slider with Timers & Primary Theme Color
                         if (img.isVideo && currentVideoPlayer != null) {
                             Row(

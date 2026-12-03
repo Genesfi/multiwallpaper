@@ -2,6 +2,7 @@
 
 package gustian.multiwallpaper
 
+import android.app.WallpaperColors
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -279,6 +280,124 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         private var swipeAnimDuration = 400L
 
         private var isDrawScheduled = false
+        private val computedColorsCache = object : LinkedHashMap<String, WallpaperColors>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WallpaperColors>?) = size > 32
+        }
+        @Volatile private var lastNotifiedColors: WallpaperColors? = null
+        private var lastNotifiedColorUri: String? = null
+        private var colorComputeJob: Job? = null
+        private val colorNotifyRunnable = Runnable { computeAndNotifyColorsForCurrentPage() }
+
+        private fun scheduleWallpaperColorUpdate(delayMs: Long = 250L) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return
+            handler.removeCallbacks(colorNotifyRunnable)
+            handler.postDelayed(colorNotifyRunnable, delayMs)
+        }
+
+        private fun buildTinyColorBitmapForPage(targetIdx: Int): Bitmap? {
+            return synchronized(bitmapLock) {
+                val src = pageBitmaps[targetIdx]?.takeIf { !it.isRecycled }
+                    ?: pageThumbnails[targetIdx]?.takeIf { !it.isRecycled }
+                    ?: return@synchronized null
+                try {
+                    Bitmap.createScaledBitmap(src, 64, 64, false)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        private fun computeAndNotifyColorsForCurrentPage() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return
+            val targetIdx = manualPageIndex
+            val activeIsVideo = isPlayingVideo || mediaMode == "VIDEO_ONLY"
+            val activeUri = if (activeIsVideo) currentVideoUri else synchronized(bitmapLock) { pageUris[targetIdx] }
+            if (activeUri.isNullOrBlank() || activeUri == "Loading..." || activeUri == lastNotifiedColorUri) return
+
+            computedColorsCache[activeUri]?.let { cached ->
+                lastNotifiedColors = cached
+                lastNotifiedColorUri = activeUri
+                try { notifyColorsChanged() } catch (_: Exception) {}
+                return
+            }
+
+            colorComputeJob?.cancel()
+            colorComputeJob = engineScope.launch(Dispatchers.Default) {
+                var tinyBmp: Bitmap? = if (activeIsVideo) {
+                    withContext(Dispatchers.IO) {
+                        val retriever = android.media.MediaMetadataRetriever()
+                        try {
+                            val u = Uri.parse(activeUri)
+                            if (u.scheme == "file") retriever.setDataSource(u.path)
+                            else retriever.setDataSource(applicationContext, u)
+                            val frame = retriever.getFrameAtTime(0)
+                            if (frame != null) {
+                                val scaled = try { Bitmap.createScaledBitmap(frame, 64, 64, false) } catch (_: Exception) { null }
+                                if (scaled != frame) frame.recycle()
+                                scaled
+                            } else null
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            try { retriever.release() } catch (_: Exception) {}
+                        }
+                    }
+                } else {
+                    buildTinyColorBitmapForPage(targetIdx)
+                }
+
+                if (tinyBmp == null || tinyBmp.isRecycled) return@launch
+                val colors = try {
+                    WallpaperColors.fromBitmap(tinyBmp)
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    try { if (!tinyBmp.isRecycled) tinyBmp.recycle() } catch (_: Exception) {}
+                }
+                if (colors == null || !isActive) return@launch
+
+                withContext(Dispatchers.Main) {
+                    val stillCurrentUri = if (isPlayingVideo || mediaMode == "VIDEO_ONLY") {
+                        currentVideoUri
+                    } else {
+                        synchronized(bitmapLock) { pageUris[manualPageIndex] }
+                    }
+                    computedColorsCache[activeUri] = colors
+                    if (stillCurrentUri == activeUri) {
+                        lastNotifiedColors = colors
+                        lastNotifiedColorUri = activeUri
+                        try { notifyColorsChanged() } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+
+        override fun onComputeColors(): WallpaperColors? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return super.onComputeColors()
+            lastNotifiedColors?.let { return it }
+            val activeUri = synchronized(bitmapLock) { pageUris[manualPageIndex] }
+            if (!activeUri.isNullOrBlank()) {
+                computedColorsCache[activeUri]?.let { cached ->
+                    lastNotifiedColors = cached
+                    lastNotifiedColorUri = activeUri
+                    return cached
+                }
+                val tiny = buildTinyColorBitmapForPage(manualPageIndex)
+                if (tiny != null && !tiny.isRecycled) {
+                    try {
+                        val computed = WallpaperColors.fromBitmap(tiny)
+                        computedColorsCache[activeUri] = computed
+                        lastNotifiedColors = computed
+                        lastNotifiedColorUri = activeUri
+                        return computed
+                    } catch (_: Exception) {
+                    } finally {
+                        try { if (!tiny.isRecycled) tiny.recycle() } catch (_: Exception) {}
+                    }
+                }
+            }
+            return null
+        }
         private val vsyncDrawCallback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
                 isDrawScheduled = false
@@ -826,6 +945,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
 
             startExoPlayerPlayback(videoUriString)
+            scheduleWallpaperColorUpdate(350L)
         }
 
         private fun switchToVideoPage(targetIndex: Int) {
@@ -1316,11 +1436,13 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     }
                 }
 
-                // CRITICAL: Clear Pano Metadata if mode was toggled OFF
-                if (oldPanoramicScrollEnabled && !panoramicScrollEnabled) {
-                    Log.d("MW_DEBUG", "[$prefsName] Pano Disabled: Purging scroll offsets and force reloading.")
+                // CRITICAL: Purge Pano metadata & thumbnails when Pano / Smart Pano mode toggles
+                if (oldPanoramicScrollEnabled != panoramicScrollEnabled || oldSmartPanoramaEnabled != smartPanoramaEnabled) {
+                    Log.d("MW_DEBUG", "[$prefsName] Pano/SmartPano Toggled ($panoramicScrollEnabled/$smartPanoramaEnabled): Purging stale offsets.")
                     synchronized(bitmapLock) {
                         pageScrollOffsets.clear()
+                        pageThumbnails.values.forEach { it.recycle() }
+                        pageThumbnails.clear()
                     }
                 }
 
@@ -1447,6 +1569,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             unregisterEngine(this)
             if (activeEngine == this) activeEngine = null
             engineScope.cancel()
+            colorComputeJob?.cancel()
+            handler.removeCallbacks(colorNotifyRunnable)
             handler.removeCallbacks(loadingRedrawRunnable)
             handler.removeCallbacks(rotationRunnable)
             Choreographer.getInstance().removeFrameCallback(vsyncDrawCallback)
@@ -1475,9 +1599,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     lastX = event.x
                     lastY = event.y
-                    isSwiping = true
-                    isSwipeAnimating = false
-                    swipeAnimJob?.cancel()
+                    if (isStaticLauncher) {
+                        isSwiping = true
+                        isSwipeAnimating = false
+                        swipeAnimJob?.cancel()
+                    }
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
                     if (isSwiping && isStaticLauncher && transitionType != "cut") {
@@ -1529,8 +1655,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     } else {
                         lastTapTime = currTime
                         
-                        // SWIPE HANDLING (VIDEO vs IMAGE)
-                        if (shouldRotate && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
+                        // SWIPE HANDLING (Static/Manual launcher only; Auto xStep > 0f uses onOffsetsChanged)
+                        if (isStaticLauncher && shouldRotate && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
                             val isPrev = deltaX > 0
                             val targetIdx = if (isPrev) {
                                 (manualPageIndex - 1 + detectedPages) % detectedPages
@@ -1561,6 +1687,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             
                             needsNodeUpdate = true
                             animateSwipeCompletion()
+                            scheduleWallpaperColorUpdate(300L)
                             // Only spawn neighbor gap repair when current page or immediate +/-1 neighbors actually have a gap
                             val hasNeighborGap = synchronized(bitmapLock) {
                                 val prevP = (manualPageIndex - 1 + detectedPages) % detectedPages
@@ -1583,7 +1710,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     }
                                 }
                             }
-                        } else {
+                        } else if (isStaticLauncher) {
                             // CANCEL SWIPE: Balikkan ke posisi awal jika syarat tidak terpenuhi
                             animateSwipeCancel()
                         }
@@ -1765,52 +1892,64 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
         }
 
+        private fun syncPageFromLauncherOffset(validXOffset: Float, effectiveStep: Float, modeLabel: String): Boolean {
+            val hasPages = pageBitmaps.isNotEmpty() || isPlayingVideo || mediaMode == "VIDEO_ONLY"
+            if (!hasPages || effectiveStep <= 0f) return false
+            val targetIndex = (validXOffset / effectiveStep).roundToInt()
+            val clampedIndex = targetIndex.coerceIn(0, (detectedPages - 1).coerceAtLeast(0))
+            if (manualPageIndex == clampedIndex) return false
+            lastSwipeDirection = if (clampedIndex >= manualPageIndex) 1 else -1
+            if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
+                WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE VIDEO ($modeLabel) -> Page $clampedIndex." }
+                switchToVideoPage(clampedIndex)
+            } else {
+                manualPageIndex = clampedIndex
+                needsNodeUpdate = true
+                val currentUri = pageUris[manualPageIndex] ?: "Empty"
+                val currentScroll = pageScrollOffsets[manualPageIndex]
+                val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
+                val imgName = currentUri.substringAfterLast("/")
+                WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName" }
+                scheduleWallpaperColorUpdate(300L)
+            }
+            return true
+        }
+
         override fun onOffsetsChanged(xOffset: Float, yOffset: Float, xStep: Float, yStep: Float, xPixels: Int, yPixels: Int) {
             val validXOffset = if (xOffset.isNaN()) 0f else xOffset
             val validXStep = if (xStep.isNaN()) 0f else xStep
-            
+
             // --- MODE POCO / MANUAL ---
-            if (isStaticLauncher || (validXStep <= 0f && !prefsName.contains("lock"))) {
-                // Jika xStep 0 (Poco), kita paksa mode Static agar manual swipe aktif
+            // Never trap manualPageCount == 0 in Static mode once the launcher reports validXStep > 0f.
+            val useStaticHandling = manualPageCount > 0 || (validXStep <= 0f && !prefsName.contains("lock"))
+            if (useStaticHandling) {
                 if (!isStaticLauncher && validXStep <= 0f) {
                     isStaticLauncher = true
                     if (detectedPages <= 1) detectedPages = 20
                 }
-                
                 this.xStep = 0f
                 if (kotlin.math.abs(this.xOffset - validXOffset) > 0.0001f) {
                     this.xOffset = validXOffset
-                    
-                    // SYNC manualPageIndex from launcher offset if possible (Even in Poco/Manual mode)
-                    val effectiveStep = if (this.xStep > 0f) this.xStep else if (detectedPages > 1) 1f / (detectedPages - 1).toFloat() else 0f
-                    val hasPages = pageBitmaps.isNotEmpty() || isPlayingVideo || mediaMode == "VIDEO_ONLY"
-                    if (hasPages && effectiveStep > 0f) {
-                        val targetIndex = (validXOffset / effectiveStep).roundToInt()
-                        val clampedIndex = targetIndex.coerceIn(0, detectedPages - 1)
-                        if (manualPageIndex != clampedIndex) {
-                            lastSwipeDirection = if (clampedIndex >= manualPageIndex) 1 else -1
-                            if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
-                                WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE VIDEO (Static) -> Page $clampedIndex." }
-                                switchToVideoPage(clampedIndex)
-                            } else {
-                                manualPageIndex = clampedIndex
-                                val currentUri = pageUris[manualPageIndex] ?: "Empty"
-                                val currentScroll = pageScrollOffsets[manualPageIndex]
-                                val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
-                                val imgName = currentUri.substringAfterLast("/")
-                                WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName" }
-                            }
-                        }
-                    }
-                    
+                    val effectiveStep = if (detectedPages > 1) 1f / (detectedPages - 1).toFloat() else 0f
+                    syncPageFromLauncherOffset(validXOffset, effectiveStep, "Static")
                     requestDraw()
                 }
                 return
             }
 
-            // --- MODE AUTO (HP Normal) ---
+            // --- MODE AUTO (Launcher reports valid xStep > 0f) ---
             if (!visible && validXOffset == 0f && validXStep == 0f) return
 
+            // Recover cleanly if a transient 0f xStep briefly forced static/touch state earlier
+            if (isStaticLauncher || isSwiping || isSwipeAnimating || swipeOffset != 0f) {
+                isStaticLauncher = false
+                isSwiping = false
+                isSwipeAnimating = false
+                swipeAnimJob?.cancel()
+                swipeOffset = 0f
+            }
+
+            val stepChanged = kotlin.math.abs(this.xStep - validXStep) > 0.0001f
             if (validXStep <= 0f) {
                 if (detectedPages != 20) {
                     WallpaperLog.w("MW_DEBUG", "[$prefsName] Anti-1-Page: Launcher reported static (0), but we suspect 20 pages. Delaying decision...")
@@ -1823,38 +1962,35 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 if (newDetectedPages != detectedPages && newDetectedPages in 1..50) {
                     WallpaperLog.i("MW_DEBUG") { "[$prefsName] Page Detection: Launcher changed from $detectedPages to $newDetectedPages pages. Debouncing..." }
                     detectedPages = newDetectedPages
+                    synchronized(bitmapLock) {
+                        val obsolete = pageBitmaps.keys.filter { it >= detectedPages }
+                        for (k in obsolete) {
+                            val old = pageBitmaps.remove(k)
+                            pageUris.remove(k)
+                            pageFocalPoints.remove(k)
+                            pageScrollOffsets.remove(k)
+                            pageThumbnails.remove(k)?.recycle()
+                            if (old != null && !pageBitmaps.values.any { it == old }) old.recycle()
+                        }
+                        if (manualPageIndex >= detectedPages) {
+                            manualPageIndex = (detectedPages - 1).coerceAtLeast(0)
+                        }
+                        needsNodeUpdate = true
+                    }
                     handler.removeCallbacks(reloadRunnable)
                     handler.postDelayed(reloadRunnable, 500)
                 }
                 this.xStep = validXStep
             }
 
-            // Update manualPageIndex berdasarkan offset sistem
+            // Update offset & ALWAYS redraw while visible so fluid launcher swipe frames render smoothly
             val offsetDelta = kotlin.math.abs(this.xOffset - validXOffset)
-            if (visible && (offsetDelta > 0.0001f || this.xStep != validXStep)) {
+            if (visible && (offsetDelta > 0.0001f || stepChanged)) {
                 this.xOffset = validXOffset
-                
-                // SYNC manualPageIndex from launcher offset
                 val effectiveStep = if (this.xStep > 0f) this.xStep else if (detectedPages > 1) 1f / (detectedPages - 1).toFloat() else 0f
-                val hasPages = pageBitmaps.isNotEmpty() || isPlayingVideo || mediaMode == "VIDEO_ONLY"
-                if (hasPages && effectiveStep > 0f) {
-                    val targetIndex = (validXOffset / effectiveStep).roundToInt()
-                    val clampedIndex = targetIndex.coerceIn(0, detectedPages - 1)
-                    if (manualPageIndex != clampedIndex) {
-                        lastSwipeDirection = if (clampedIndex >= manualPageIndex) 1 else -1
-                        if (isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY")) {
-                            WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE VIDEO (Auto) -> Page $clampedIndex." }
-                            switchToVideoPage(clampedIndex)
-                        } else {
-                            manualPageIndex = clampedIndex
-                            val currentUri = pageUris[manualPageIndex] ?: "Empty"
-                            val currentScroll = pageScrollOffsets[manualPageIndex]
-                            val panoStatus = if (currentScroll != null) "PANO (Offset: $currentScroll)" else "NO PANO"
-                            val imgName = currentUri.substringAfterLast("/")
-                            WallpaperLog.i("MW_DEBUG") { "[$prefsName] OFFSET CHANGE -> Page $clampedIndex | $panoStatus | Img: $imgName" }
-                            requestDraw()
-                        }
-                    }
+                syncPageFromLauncherOffset(validXOffset, effectiveStep, "Auto")
+                if (!(isServiceEnabled && (isPlayingVideo || mediaMode == "VIDEO_ONLY"))) {
+                    requestDraw()
                 }
             }
         }
@@ -2308,6 +2444,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
                             needsOtherPagesRefresh = detectedPages > 1
                             scheduleRotation()
+                            scheduleWallpaperColorUpdate(200L)
                             preloadNextWallpaper()
                             refreshImmediateNeighbors()
                         }
@@ -2848,6 +2985,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             
                             needsOtherPagesRefresh = detectedPages > 1
                             scheduleRotation()
+                            scheduleWallpaperColorUpdate(200L)
                             preloadNextWallpaper()
                             refreshImmediateNeighbors()
                             if (focal == null && swappedSpan == 1 && smartCropEnabled) {
@@ -2931,6 +3069,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         // Successfully loaded and swapped
                         if (isLoading) isLoading = false
                         needsNodeUpdate = true
+                        scheduleWallpaperColorUpdate(100L)
                     } else {
                         Log.w("MW_DEBUG", "[$prefsName] Transition FINISHED but nextBitmap is missing. Cleaning up old bitmap to prevent snap-back.")
                         // SNAP-BACK FIX: Recycle old bitmap so it doesn't reappear while waiting for rotation job
@@ -3132,19 +3271,24 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             for (i in 0 until firstSpan) {
                                 protectedSet.add((manualPageIndex + i) % detectedPages)
                             }
-                            // Also protect neighbors for smoothness
-                            protectedSet.add((manualPageIndex - 1 + detectedPages) % detectedPages)
+                            // Only protect previous neighbor if it isn't holding a stale panorama offset
+                            val prevIdx = (manualPageIndex - 1 + detectedPages) % detectedPages
+                            if (!panoramicScrollEnabled && pageScrollOffsets[prevIdx] == null) {
+                                protectedSet.add(prevIdx)
+                            }
 
-                            // Only recycle what's NOT a protected page
-                            pageBitmaps.forEach { (idx, b) -> if (!protectedSet.contains(idx)) b.recycle() }
-                            
-                            // Remove stale records except protected
+                            val protectedBitmaps = protectedSet.mapNotNull { pageBitmaps[it] }.toSet()
+                            pageBitmaps.forEach { (idx, b) ->
+                                if (!protectedSet.contains(idx) && !protectedBitmaps.contains(b)) b.recycle()
+                            }
+
                             val keysToRemove = pageBitmaps.keys.filter { !protectedSet.contains(it) }
                             keysToRemove.forEach { k ->
                                 pageBitmaps.remove(k)
                                 pageUris.remove(k)
                                 pageFocalPoints.remove(k)
                                 pageScrollOffsets.remove(k)
+                                pageThumbnails.remove(k)?.recycle()
                             }
                             
                             if (firstBitmap != null) {
@@ -3165,6 +3309,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 scheduleAsyncFocalDetection(manualPageIndex, firstBitmap, visibleUri, delayMs = 0L)
                             }
                             addToHistory(visibleUri)
+                            scheduleWallpaperColorUpdate(150L)
                         }
                     }
                     // SHOW CURRENT IMAGES IMMEDIATELY
@@ -3970,14 +4115,15 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
 
             // SMART DRAW: Support per-page loading state instead of global check
+            val maxPageIdx = (detectedPages - 1).coerceAtLeast(0)
             val pos = if (xStep > 0f) {
-                xOffset / xStep
+                (xOffset / xStep).coerceIn(0f, maxPageIdx.toFloat())
             } else {
                 val rawPos = manualPageIndex.toFloat() - swipeOffset
                 val total = detectedPages.toFloat().coerceAtLeast(1f)
                 (rawPos % total + total) % total
             }
-            val idx = pos.roundToInt() % detectedPages
+            val idx = pos.roundToInt().coerceIn(0, maxPageIdx)
 
             if (pageBitmaps[idx] == null && pageThumbnails[idx] == null && !isTransitioning) {
                 // PANIC REPAIR: If the current visible page is empty, trigger immediate repair
@@ -4006,7 +4152,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             }
 
             val isFluid = if (xStep > 0f) {
-                kotlin.math.abs((xOffset / xStep) - (xOffset / xStep).roundToInt()) > 0.001f
+                kotlin.math.abs(pos - pos.roundToInt()) > 0.001f
             } else {
                 isSwiping || isSwipeAnimating // Stay fluid during swipe animation
             }
@@ -4049,8 +4195,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     val node = visualEffectNode!!
                     node.setPosition(0, 0, w, h)
                     
-                    // GPU SMART CACHE: Re-record cuma kalau perlu (Wallpaper ganti atau Efek berubah)
-                    if (needsNodeUpdate || lastRenderedIdx != idx) {
+                    // GPU SMART CACHE: Re-record cuma kalau perlu (Wallpaper ganti, animasi swipe, atau Efek berubah)
+                    if (needsNodeUpdate || lastRenderedIdx != idx || isFluid || isTransitioning) {
                         // Apply Blur to the Node (Global background blur OR placeholder blur)
                         val baseBlur = if (blurEnabled) blurRadius else 0f
                         val placeholderBlur = if (isUsingPlaceholder) 40f else 0f
@@ -4357,11 +4503,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 return
             }
 
-            // Priority 2: Manual Swipe Transitions
+            // Priority 2: Manual / Launcher Swipe Transitions
             if (isFluid) {
-                val l = pos.toInt() % detectedPages
-                val r = (l + 1) % detectedPages
-                val f = pos - pos.toInt()
+                val l = pos.toInt().coerceIn(0, maxIdx)
+                val r = if (xStep > 0f) (l + 1).coerceAtMost(maxIdx) else (l + 1) % detectedPages
+                val f = (pos - pos.toInt()).coerceIn(0f, 1f)
                 
                 val lb = pageBitmaps[l]
                 val rb = pageBitmaps[r]

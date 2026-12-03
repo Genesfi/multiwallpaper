@@ -91,32 +91,35 @@ object SmartCropEngine {
         prefsName: String,
         context: Context,
         scope: CoroutineScope,
-        isBackground: Boolean = false
+        isBackground: Boolean = false,
+        forceRefresh: Boolean = false
     ): PointF {
         val db = AppDatabase.getDatabase(context)
         val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         val useFavorites = prefs.getBoolean("use_favorites_only", false)
 
-        // 1. Check Room Cache across BOTH tables (fallback if one table is null)
-        val cached = withContext(Dispatchers.IO) {
-            val primary = if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
-            else db.scannedImageDao().getFocalPoint(uriString, targetName)
+        if (!forceRefresh) {
+            // 1. Check Room Cache across BOTH tables (fallback if one table is null)
+            val cached = withContext(Dispatchers.IO) {
+                val primary = if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
+                else db.scannedImageDao().getFocalPoint(uriString, targetName)
 
-            if (primary?.focalX != null && primary.focalY != null) {
-                primary
-            } else {
-                val secondary = if (useFavorites) db.scannedImageDao().getFocalPoint(uriString, targetName)
-                else db.favoriteDao().getFocalPoint(uriString, targetName)
-                if (secondary?.focalX != null && secondary.focalY != null) {
-                    // Backfill primary table asynchronously so both stay synced
-                    saveFocalPointToDb(db, scope, uriString, targetName, PointF(secondary.focalX, secondary.focalY))
-                    secondary
-                } else null
+                if (primary?.focalX != null && primary.focalY != null) {
+                    primary
+                } else {
+                    val secondary = if (useFavorites) db.scannedImageDao().getFocalPoint(uriString, targetName)
+                    else db.favoriteDao().getFocalPoint(uriString, targetName)
+                    if (secondary?.focalX != null && secondary.focalY != null) {
+                        // Backfill primary table asynchronously so both stay synced
+                        saveFocalPointToDb(db, scope, uriString, targetName, PointF(secondary.focalX, secondary.focalY))
+                        secondary
+                    } else null
+                }
             }
-        }
-        if (cached?.focalX != null && cached.focalY != null) {
-            return PointF(cached.focalX, cached.focalY)
+            if (cached?.focalX != null && cached.focalY != null) {
+                return PointF(cached.focalX, cached.focalY)
+            }
         }
 
         val cacheKey = "$targetName|$uriString"
@@ -144,14 +147,16 @@ object SmartCropEngine {
 
         val runInference: suspend () -> PointF = {
             withContext(Dispatchers.Default) {
-                // Re-check cache after acquiring permit in case another job just persisted it
-                val rechecked = withContext(Dispatchers.IO) {
-                    val p = if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
-                    else db.scannedImageDao().getFocalPoint(uriString, targetName)
-                    if (p?.focalX != null && p.focalY != null) p else null
-                }
-                if (rechecked?.focalX != null && rechecked.focalY != null) {
-                    return@withContext PointF(rechecked.focalX, rechecked.focalY)
+                if (!forceRefresh) {
+                    // Re-check cache after acquiring permit in case another job just persisted it
+                    val rechecked = withContext(Dispatchers.IO) {
+                        val p = if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
+                        else db.scannedImageDao().getFocalPoint(uriString, targetName)
+                        if (p?.focalX != null && p.focalY != null) p else null
+                    }
+                    if (rechecked?.focalX != null && rechecked.focalY != null) {
+                        return@withContext PointF(rechecked.focalX, rechecked.focalY)
+                    }
                 }
 
                 // Downscale proxy to 400px so mid-shot and full-body faces retain detail without slowing sweeps
@@ -389,19 +394,39 @@ object SmartCropEngine {
         uriString: String,
         targetName: String,
         context: Context,
-        scope: CoroutineScope
+        scope: CoroutineScope,
+        forceRefresh: Boolean = false
     ): PointF? = withContext(Dispatchers.IO) {
         val prefsName = if (targetName == "LOCK") "multi_wallpaper_prefs_lock" else "multi_wallpaper_prefs"
-        getCachedFocalPoint(uriString, prefsName, context)?.let { return@withContext it }
+        if (!forceRefresh) {
+            getCachedFocalPoint(uriString, prefsName, context)?.let { return@withContext it }
+        }
 
         val proxy = decodeProxyBitmap(context, Uri.parse(uriString), 480) ?: return@withContext null
         try {
-            detectFocalPoint(proxy, uriString, prefsName, context, scope)
+            detectFocalPoint(proxy, uriString, prefsName, context, scope, forceRefresh = forceRefresh)
         } finally {
             try {
                 if (!proxy.isRecycled) proxy.recycle()
             } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * Persists a user-adjusted custom focal point for a specific image across both tables.
+     */
+    suspend fun saveManualFocalPoint(
+        uriString: String,
+        targetName: String,
+        x: Float,
+        y: Float,
+        context: Context
+    ) = withContext(Dispatchers.IO) {
+        val db = AppDatabase.getDatabase(context)
+        val cx = x.coerceIn(0.05f, 0.95f)
+        val cy = y.coerceIn(0.05f, 0.95f)
+        try { db.scannedImageDao().updateFocalPoint(uriString, targetName, cx, cy) } catch (_: Exception) {}
+        try { db.favoriteDao().updateFocalPoint(uriString, targetName, cx, cy) } catch (_: Exception) {}
     }
 
     private fun decodeProxyBitmap(context: Context, uri: Uri, targetMaxDim: Int): Bitmap? {
