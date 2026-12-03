@@ -1253,11 +1253,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _webtoonViewMode.value = enabled
     }
 
-    fun detectSmartCropForImage(uriString: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val targetName = _settingsTarget.value.name
-            SmartCropEngine.detectFocalPointFromUri(uriString, targetName, getApplication(), viewModelScope)
-        }
+    suspend fun detectSmartCropForImage(uriString: String): Pair<Float, Float>? {
+        val targetName = _settingsTarget.value.name
+        val focal = SmartCropEngine.detectFocalPointFromUri(uriString, targetName, getApplication(), viewModelScope)
+            ?: return null
+        return focal.x to focal.y
     }
 
     fun setGallerySearchQuery(query: String) {

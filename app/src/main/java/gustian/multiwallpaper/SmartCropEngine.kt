@@ -60,7 +60,7 @@ object SmartCropEngine {
                     .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
                     .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
                     .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-                    .setMinFaceSize(0.15f)
+                    .setMinFaceSize(0.06f)
                     .build()
                 FaceDetection.getClient(options).also { globalFaceDetector = it }
             }
@@ -154,8 +154,8 @@ object SmartCropEngine {
                     return@withContext PointF(rechecked.focalX, rechecked.focalY)
                 }
 
-                // Downscale proxy to 320px for fast ML Kit face sweeps + saliency (2.25x fewer pixels than 480px)
-                val targetSize = 320
+                // Downscale proxy to 400px so mid-shot and full-body faces retain detail without slowing sweeps
+                val targetSize = 400
                 val scale = (targetSize.toFloat() / maxOf(bitmap.width, bitmap.height)).coerceAtMost(1f)
 
                 val scaledBitmap: Bitmap? = if (scale < 1f) {

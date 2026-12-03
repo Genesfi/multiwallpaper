@@ -48,7 +48,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.ScaleFactor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -150,6 +155,55 @@ enum class NavigationTab { FOLDERS, GALLERY, FAVORITES, SETTINGS }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun SearchTopBar(
+    query: String,
+    placeholder: String,
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) {
+        delay(60)
+        focusRequester.requestFocus()
+        keyboardController?.show()
+    }
+    TopAppBar(
+        title = {
+            TextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = { Text(placeholder, fontSize = 16.sp) },
+                singleLine = true,
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+            )
+        },
+        navigationIcon = {
+            IconButton(onClick = onClose) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search")
+            }
+        },
+        actions = {
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { onQueryChange("") }) {
+                    Icon(Icons.Default.Close, contentDescription = "Clear search")
+                }
+            }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 fun MainLayout() {
     val viewModel: HomeViewModel = viewModel()
     val activity = LocalContext.current as? ComponentActivity
@@ -181,6 +235,7 @@ fun MainLayout() {
     var selectedSettingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     var settingsSearchActive by remember { mutableStateOf(false) }
     var settingsSearchQuery by remember { mutableStateOf("") }
+    var gallerySearchActive by remember { mutableStateOf(false) }
     var showRotationHistoryDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
@@ -193,42 +248,33 @@ fun MainLayout() {
         }
     }
 
+    BackHandler(enabled = currentTab == NavigationTab.GALLERY && gallerySearchActive) {
+        gallerySearchActive = false
+        viewModel.setGallerySearchQuery("")
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         topBar = {
             if (currentTab == NavigationTab.SETTINGS && settingsSearchActive) {
-                TopAppBar(
-                    title = {
-                        TextField(
-                            value = settingsSearchQuery,
-                            onValueChange = { settingsSearchQuery = it },
-                            placeholder = { Text("Search settings...", fontSize = 16.sp) },
-                            singleLine = true,
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = Color.Transparent,
-                                unfocusedContainerColor = Color.Transparent,
-                                focusedIndicatorColor = Color.Transparent,
-                                unfocusedIndicatorColor = Color.Transparent
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            settingsSearchActive = false
-                            settingsSearchQuery = ""
-                        }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search")
-                        }
-                    },
-                    actions = {
-                        if (settingsSearchQuery.isNotEmpty()) {
-                            IconButton(onClick = { settingsSearchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear search")
-                            }
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+                SearchTopBar(
+                    query = settingsSearchQuery,
+                    placeholder = "Search settings...",
+                    onQueryChange = { settingsSearchQuery = it },
+                    onClose = {
+                        settingsSearchActive = false
+                        settingsSearchQuery = ""
+                    }
+                )
+            } else if (currentTab == NavigationTab.GALLERY && gallerySearchActive) {
+                SearchTopBar(
+                    query = gallerySearchQuery,
+                    placeholder = "Search gallery...",
+                    onQueryChange = { viewModel.setGallerySearchQuery(it) },
+                    onClose = {
+                        gallerySearchActive = false
+                        viewModel.setGallerySearchQuery("")
+                    }
                 )
             } else if (currentTab == NavigationTab.SETTINGS && selectedSettingsCategory != null) {
                 val activeCat = selectedSettingsCategory!!
@@ -288,7 +334,9 @@ fun MainLayout() {
                     Text(
                         if (currentTab == NavigationTab.SETTINGS) "Settings" else "Multi Wallpaper",
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 20.sp
+                        fontSize = 20.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 },
                 navigationIcon = {
@@ -317,23 +365,8 @@ fun MainLayout() {
                     } else if (currentTab == NavigationTab.GALLERY && selectedGalleryFolderUris.isNotEmpty()) {
                         IconButton(onClick = { viewModel.toggleFavoriteSelectedFolders() }) { Icon(Icons.Default.Star, null, tint = Color(0xFFEAB308)) }
                     } else if (currentTab == NavigationTab.GALLERY) {
-                        var showSearch by remember { mutableStateOf(false) }
-                        if (showSearch) {
-                            OutlinedTextField(
-                                value = gallerySearchQuery,
-                                onValueChange = { viewModel.setGallerySearchQuery(it) },
-                                modifier = Modifier.width(180.dp).padding(end = 8.dp),
-                                placeholder = { Text("Search...", fontSize = 12.sp) },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                trailingIcon = {
-                                    IconButton(onClick = { showSearch = false; viewModel.setGallerySearchQuery("") }) {
-                                        Icon(Icons.Default.Close, null, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                            )
-                        } else {
-                            IconButton(onClick = { showSearch = true }) { Icon(Icons.Default.Search, null, tint = MaterialTheme.colorScheme.primary) }
+                        IconButton(onClick = { gallerySearchActive = true }) {
+                            Icon(Icons.Default.Search, null, tint = MaterialTheme.colorScheme.primary)
                         }
                         
                         IconButton(onClick = { 
@@ -3797,7 +3830,7 @@ fun ImageDetailDialog(
     onBlacklist: (WallpaperImg) -> Unit,
     isWebtoonMode: Boolean = false,
     onToggleWebtoonMode: (() -> Unit)? = null,
-    onDetectSmartCrop: ((WallpaperImg) -> Unit)? = null,
+    onDetectSmartCrop: (suspend (WallpaperImg) -> Pair<Float, Float>?)? = null,
     onRelease: ((WallpaperImg) -> Unit)? = null,
     onLoadMore: (() -> Unit)? = null
 ) {
@@ -3868,11 +3901,26 @@ fun ImageDetailDialog(
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
 
+    // Smart Crop settings parity with live wallpaper engine (plus immediate in-memory detection cache)
+    val aiPrefs = remember(context) { context.getSharedPreferences("multi_wallpaper_prefs", Context.MODE_PRIVATE) }
+    val aiAdvanced = remember { aiPrefs.getBoolean("ai_advanced_enabled", false) }
+    val aiZoomSlack = remember { if (aiAdvanced) aiPrefs.getFloat("ai_zoom_slack", 1.45f) else 1.45f }
+    val aiSensX = remember { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_x", 0.9f) else 0.9f }
+    val aiSensY = remember { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_y", 0.4f) else 0.4f }
+    val detectedFocalCache = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
+
     // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
     val activeImgForAi = images.getOrNull(currentIndex)
     LaunchedEffect(activeImgForAi?.uriString) {
-        if (activeImgForAi != null && !activeImgForAi.isVideo && (activeImgForAi.focalX == null || activeImgForAi.focalY == null)) {
-            onDetectSmartCrop?.invoke(activeImgForAi)
+        if (activeImgForAi != null && !activeImgForAi.isVideo) {
+            val hasCoords = (activeImgForAi.focalX != null && activeImgForAi.focalY != null) ||
+                detectedFocalCache.containsKey(activeImgForAi.uriString)
+            if (!hasCoords) {
+                val detected = onDetectSmartCrop?.invoke(activeImgForAi)
+                if (detected != null) {
+                    detectedFocalCache[activeImgForAi.uriString] = detected
+                }
+            }
         }
     }
 
@@ -4009,13 +4057,9 @@ fun ImageDetailDialog(
                                     )
                                 }
                             } else {
-                                val focalPoint = remember(itemImg, isSmartPreview) {
-                                    if (isSmartPreview && itemImg.focalX != null && itemImg.focalY != null) {
-                                        androidx.compose.ui.graphics.TransformOrigin(itemImg.focalX, itemImg.focalY)
-                                    } else {
-                                        androidx.compose.ui.graphics.TransformOrigin.Center
-                                    }
-                                }
+                                val resolvedItemFocal = detectedFocalCache[itemImg.uriString]
+                                    ?: if (itemImg.focalX != null && itemImg.focalY != null) (itemImg.focalX to itemImg.focalY) else null
+                                val zoomScale = maxOf(1.1f, aiZoomSlack)
                                 AsyncImage(
                                     model = Uri.parse(itemImg.uriString),
                                     contentDescription = null,
@@ -4023,10 +4067,17 @@ fun ImageDetailDialog(
                                         .fillMaxWidth()
                                         .clipToBounds()
                                         .graphicsLayer {
-                                            if (isSmartPreview && itemImg.focalX != null && itemImg.focalY != null) {
-                                                transformOrigin = focalPoint
-                                                scaleX = 1.35f
-                                                scaleY = 1.35f
+                                            if (isSmartPreview && resolvedItemFocal != null) {
+                                                val fx = resolvedItemFocal.first.coerceIn(0f, 1f)
+                                                val fy = resolvedItemFocal.second.coerceIn(0f, 1f)
+                                                val maxTx = size.width * (zoomScale - 1f) / 2f
+                                                val maxTy = size.height * (zoomScale - 1f) / 2f
+                                                val targetTx = ((0.5f - fx) * size.width * zoomScale).coerceIn(-maxTx, maxTx)
+                                                val targetTy = ((0.5f - fy) * size.height * zoomScale).coerceIn(-maxTy, maxTy)
+                                                scaleX = zoomScale
+                                                scaleY = zoomScale
+                                                translationX = targetTx
+                                                translationY = targetTy
                                             }
                                         },
                                     contentScale = ContentScale.FillWidth
@@ -4076,6 +4127,7 @@ fun ImageDetailDialog(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .graphicsLayer {
                                     val isCurrentPage = page == pagerState.currentPage
                                     scaleX = if (isCurrentPage) animatedScale else 1f
@@ -4085,11 +4137,45 @@ fun ImageDetailDialog(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            val focalPoint = remember(img, isSmartPreview) {
-                                if (isSmartPreview && img.focalX != null && img.focalY != null) {
-                                    androidx.compose.ui.graphics.TransformOrigin(img.focalX, img.focalY)
+                            val resolvedFocal = detectedFocalCache[img.uriString]
+                                ?: if (img.focalX != null && img.focalY != null) (img.focalX to img.focalY) else null
+                            val smartZoom = maxOf(1.1f, aiZoomSlack)
+                            val smartScale = remember(isSmartPreview, resolvedFocal, smartZoom) {
+                                if (isSmartPreview && resolvedFocal != null) {
+                                    object : ContentScale {
+                                        override fun computeScaleFactor(srcSize: androidx.compose.ui.geometry.Size, dstSize: androidx.compose.ui.geometry.Size): ScaleFactor {
+                                            val sBase = maxOf(dstSize.width / srcSize.width, dstSize.height / srcSize.height)
+                                            val s = sBase * smartZoom
+                                            return ScaleFactor(s, s)
+                                        }
+                                    }
+                                } else if (isSmartPreview) {
+                                    ContentScale.Crop
                                 } else {
-                                    androidx.compose.ui.graphics.TransformOrigin.Center
+                                    ContentScale.Fit
+                                }
+                            }
+                            val smartAlignment = remember(isSmartPreview, resolvedFocal, aiSensX, aiSensY) {
+                                if (isSmartPreview && resolvedFocal != null) {
+                                    val fx = resolvedFocal.first.coerceIn(0f, 1f)
+                                    val fy = resolvedFocal.second.coerceIn(0f, 1f)
+                                    Alignment { size, space, _ ->
+                                        val standardCX = (space.width - size.width) / 2f
+                                        val standardCY = (space.height - size.height) / 2f
+                                        val aiCX = (space.width / 2f) - (fx * size.width)
+                                        val aiCY = (space.height / 2f) - (fy * size.height)
+                                        val dx = kotlin.math.abs(fx - 0.5f)
+                                        val dy = kotlin.math.abs(fy - 0.5f)
+                                        val weightX = if (dx > 0.01f) ((dx - 0.01f) * (aiSensX * 11f)).coerceIn(0f, 1f) else 0f
+                                        val weightY = if (dy > 0.05f) ((dy - 0.05f) * (aiSensY * 10f)).coerceIn(0f, 1f) else 0f
+                                        val cX = (standardCX * (1f - weightX) + aiCX * weightX)
+                                            .coerceIn((space.width - size.width).toFloat().coerceAtMost(0f), 0f)
+                                        val cY = (standardCY * (1f - weightY) + aiCY * weightY)
+                                            .coerceIn((space.height - size.height).toFloat().coerceAtMost(0f), 0f)
+                                        IntOffset(cX.roundToInt(), cY.roundToInt())
+                                    }
+                                } else {
+                                    Alignment.Center
                                 }
                             }
 
@@ -4098,14 +4184,9 @@ fun ImageDetailDialog(
                                 contentDescription = null,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .graphicsLayer {
-                                        if (isSmartPreview && img.focalX != null && img.focalY != null) {
-                                            transformOrigin = focalPoint
-                                            scaleX = 1.35f // Default AI Slack simulation
-                                            scaleY = 1.35f
-                                        }
-                                    },
-                                contentScale = if (isSmartPreview) ContentScale.Crop else ContentScale.Fit
+                                    .clipToBounds(),
+                                alignment = smartAlignment,
+                                contentScale = smartScale
                             )
                         }
                     }
@@ -4177,107 +4258,75 @@ fun ImageDetailDialog(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.50f), RoundedCornerShape(16.dp))
-                                .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                .border(0.8.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "${currentIndex + 1} / ${images.size}",
                                 color = Color.White,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    shadow = androidx.compose.ui.graphics.Shadow(
-                                        color = Color.Black.copy(alpha = 0.9f),
-                                        offset = Offset(1.5f, 1.5f),
-                                        blurRadius = 4f
-                                    )
-                                )
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            if (isSmartPreview && !img.isVideo) {
+                            val activeFocalReady = detectedFocalCache.containsKey(img.uriString) || (img.focalX != null && img.focalY != null)
+                            val statusTag = when {
+                                isSmartPreview && !img.isVideo -> if (activeFocalReady) "AI Fit" else "AI..."
+                                img.isVideo -> "Video"
+                                isWebtoonMode -> "Scroll"
+                                else -> null
+                            }
+                            if (statusTag != null) {
                                 Text(
-                                    if (img.focalX != null && img.focalY != null) "Wallpaper Preview (Face AI)" else "Wallpaper Preview (Detecting AI...)",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        shadow = androidx.compose.ui.graphics.Shadow(
-                                            color = Color.Black.copy(alpha = 0.9f),
-                                            offset = Offset(1f, 1f),
-                                            blurRadius = 3f
-                                        )
-                                    )
-                                )
-                            } else if (!img.isVideo && img.focalX != null && img.focalY != null) {
-                                Text(
-                                    "Face AI Ready • ${if (isWebtoonMode) "Webtoon" else "Slide"}",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        shadow = androidx.compose.ui.graphics.Shadow(
-                                            color = Color.Black.copy(alpha = 0.9f),
-                                            offset = Offset(1f, 1f),
-                                            blurRadius = 3f
-                                        )
-                                    )
-                                )
-                            } else if (img.isVideo) {
-                                Text(
-                                    "Video Preview • ${if (isWebtoonMode) "Webtoon" else "Slide"}",
-                                    color = Color.White.copy(alpha = 0.8f),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        shadow = androidx.compose.ui.graphics.Shadow(
-                                            color = Color.Black.copy(alpha = 0.9f),
-                                            offset = Offset(1f, 1f),
-                                            blurRadius = 3f
-                                        )
-                                    )
-                                )
-                            } else if (isWebtoonMode) {
-                                Text(
-                                    "Webtoon Mode",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        shadow = androidx.compose.ui.graphics.Shadow(
-                                            color = Color.Black.copy(alpha = 0.9f),
-                                            offset = Offset(1f, 1f),
-                                            blurRadius = 3f
-                                        )
-                                    )
+                                    text = "• $statusTag",
+                                    color = if (img.isVideo) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.primary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                         }
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (onToggleWebtoonMode != null) {
-                                IconButton(
-                                    onClick = {
-                                        scale = 1f
-                                        offset = Offset.Zero
-                                        onToggleWebtoonMode()
-                                    },
+                                Box(
                                     modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
                                         .background(
                                             if (isWebtoonMode) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                                            else Color.Black.copy(alpha = 0.5f),
-                                            CircleShape
+                                            else Color.Black.copy(alpha = 0.45f)
                                         )
-                                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                        .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                        .clickable {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                            onToggleWebtoonMode()
+                                        },
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = if (isWebtoonMode) Icons.Default.ViewCarousel else Icons.Default.ViewAgenda,
-                                        contentDescription = if (isWebtoonMode) "Switch to Slide Mode" else "Switch to Webtoon Mode",
-                                        tint = Color.White
+                                        contentDescription = if (isWebtoonMode) "Switch to Slide View" else "Switch to Scroll View",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
-                            IconButton(
-                                onClick = onDismiss,
+                            Box(
                                 modifier = Modifier
-                                    .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.45f))
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                    .clickable { onDismiss() },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.Close, null, tint = Color.White)
+                                Icon(Icons.Default.Close, null, tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
