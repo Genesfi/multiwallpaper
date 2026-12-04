@@ -317,6 +317,24 @@ interface CustomPaletteDao {
 }
 
 @Dao
+interface FocalPointDao {
+    @Query("SELECT focalX, focalY FROM focal_points WHERE uriString = :uriString LIMIT 1")
+    suspend fun getFocalPoint(uriString: String): FocalPointProjection?
+
+    @Query("SELECT uriString, focalX, focalY FROM focal_points")
+    suspend fun getAllFocalPointsSync(): List<ScannedFocalProjection>
+
+    @Query("SELECT * FROM focal_points")
+    suspend fun getAllEntitiesSync(): List<FocalPointEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFocalPoint(focal: FocalPointEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(focals: List<FocalPointEntity>)
+}
+
+@Dao
 interface ScheduleDao {
     @Query("SELECT * FROM schedules WHERE target = :target ORDER BY startTime ASC")
     fun getAllSchedules(target: String): Flow<List<ScheduleEntity>>

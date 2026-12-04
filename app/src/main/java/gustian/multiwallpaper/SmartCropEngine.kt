@@ -15,6 +15,7 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import gustian.multiwallpaper.data.AppDatabase
+import gustian.multiwallpaper.data.FocalPointEntity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -100,31 +101,34 @@ object SmartCropEngine {
         val useFavorites = prefs.getBoolean("use_favorites_only", false)
 
         if (!forceRefresh) {
-            // 1. Check Room Cache across BOTH tables and BOTH targets (HOME/LOCK synced)
+            // 1. Check permanent focal_points table first, then fallback to scanned_images / favorites across both targets
             val cached = withContext(Dispatchers.IO) {
-                val primary = if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
-                else db.scannedImageDao().getFocalPoint(uriString, targetName)
-
-                if (primary?.focalX != null && primary.focalY != null) {
-                    primary
+                val permanent = db.focalPointDao().getFocalPoint(uriString)
+                if (permanent?.focalX != null && permanent.focalY != null) {
+                    permanent
                 } else {
-                    val secondary = if (useFavorites) db.scannedImageDao().getFocalPoint(uriString, targetName)
-                    else db.favoriteDao().getFocalPoint(uriString, targetName)
-                    if (secondary?.focalX != null && secondary.focalY != null) {
-                        // Backfill across tables & targets asynchronously so both stay synced
-                        saveFocalPointToDb(db, scope, uriString, PointF(secondary.focalX, secondary.focalY))
-                        secondary
+                    val primary = if (useFavorites) db.favoriteDao().getFocalPoint(uriString, targetName)
+                    else db.scannedImageDao().getFocalPoint(uriString, targetName)
+
+                    val found = if (primary?.focalX != null && primary.focalY != null) {
+                        primary
                     } else {
-                        // Fallback to the other target (HOME <-> LOCK) if already pinned/detected there
-                        val crossTarget = db.scannedImageDao().getFocalPointAnyTarget(uriString, targetName)
-                            ?.takeIf { it.focalX != null && it.focalY != null }
-                            ?: db.favoriteDao().getFocalPointAnyTarget(uriString, targetName)
+                        val secondary = if (useFavorites) db.scannedImageDao().getFocalPoint(uriString, targetName)
+                        else db.favoriteDao().getFocalPoint(uriString, targetName)
+                        if (secondary?.focalX != null && secondary.focalY != null) {
+                            secondary
+                        } else {
+                            db.scannedImageDao().getFocalPointAnyTarget(uriString, targetName)
                                 ?.takeIf { it.focalX != null && it.focalY != null }
-                        if (crossTarget?.focalX != null && crossTarget.focalY != null) {
-                            saveFocalPointToDb(db, scope, uriString, PointF(crossTarget.focalX, crossTarget.focalY))
+                                ?: db.favoriteDao().getFocalPointAnyTarget(uriString, targetName)
+                                    ?.takeIf { it.focalX != null && it.focalY != null }
                         }
-                        crossTarget
                     }
+                    if (found?.focalX != null && found.focalY != null) {
+                        // Backfill permanent focal_points table + both targets asynchronously
+                        saveFocalPointToDb(db, scope, uriString, PointF(found.focalX, found.focalY))
+                    }
+                    found
                 }
             }
             if (cached?.focalX != null && cached.focalY != null) {
@@ -160,9 +164,13 @@ object SmartCropEngine {
                 if (!forceRefresh) {
                     // Re-check cache after acquiring permit in case another job just persisted it
                     val rechecked = withContext(Dispatchers.IO) {
-                        val p = if (useFavorites) db.favoriteDao().getFocalPointAnyTarget(uriString, targetName)
-                        else db.scannedImageDao().getFocalPointAnyTarget(uriString, targetName)
-                        if (p?.focalX != null && p.focalY != null) p else null
+                        val perm = db.focalPointDao().getFocalPoint(uriString)
+                        if (perm?.focalX != null && perm.focalY != null) perm
+                        else {
+                            val p = if (useFavorites) db.favoriteDao().getFocalPointAnyTarget(uriString, targetName)
+                            else db.scannedImageDao().getFocalPointAnyTarget(uriString, targetName)
+                            if (p?.focalX != null && p.focalY != null) p else null
+                        }
                     }
                     if (rechecked?.focalX != null && rechecked.focalY != null) {
                         return@withContext PointF(rechecked.focalX, rechecked.focalY)
@@ -384,6 +392,10 @@ object SmartCropEngine {
         context: Context
     ): PointF? = withContext(Dispatchers.IO) {
         val db = AppDatabase.getDatabase(context)
+        val fromPermanent = db.focalPointDao().getFocalPoint(uriString)
+        if (fromPermanent?.focalX != null && fromPermanent.focalY != null) {
+            return@withContext PointF(fromPermanent.focalX, fromPermanent.focalY)
+        }
         val targetName = if (prefsName.contains("lock")) "LOCK" else "HOME"
         val fromScanned = db.scannedImageDao().getFocalPointAnyTarget(uriString, targetName)
         if (fromScanned?.focalX != null && fromScanned.focalY != null) {
@@ -434,6 +446,11 @@ object SmartCropEngine {
         val db = AppDatabase.getDatabase(context)
         val cx = x.coerceIn(0.05f, 0.95f)
         val cy = y.coerceIn(0.05f, 0.95f)
+        try {
+            db.focalPointDao().upsertFocalPoint(
+                FocalPointEntity(uriString = uriString, focalX = cx, focalY = cy)
+            )
+        } catch (_: Exception) {}
         try { db.scannedImageDao().updateFocalPointAllTargets(uriString, cx, cy) } catch (_: Exception) {}
         try { db.favoriteDao().updateFocalPointAllTargets(uriString, cx, cy) } catch (_: Exception) {}
     }
@@ -503,6 +520,11 @@ object SmartCropEngine {
         focal: PointF
     ) {
         scope.launch(Dispatchers.IO) {
+            try {
+                db.focalPointDao().upsertFocalPoint(
+                    FocalPointEntity(uriString = uriString, focalX = focal.x, focalY = focal.y)
+                )
+            } catch (_: Exception) {}
             try {
                 db.scannedImageDao().updateFocalPointAllTargets(uriString, focal.x, focal.y)
             } catch (_: Exception) {}

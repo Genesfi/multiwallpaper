@@ -120,3 +120,11 @@ data class CustomPaletteEntity(
     val type: String, // "DUOTONE" or "TRITONE"
     val createdTime: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "focal_points")
+data class FocalPointEntity(
+    @PrimaryKey val uriString: String,
+    val focalX: Float,
+    val focalY: Float,
+    val updatedTime: Long = System.currentTimeMillis()
+)

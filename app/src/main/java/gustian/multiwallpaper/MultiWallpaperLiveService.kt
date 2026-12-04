@@ -651,13 +651,16 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
             Log.d("MultiWallpaper", "Service loading preset: ${preset.name} (Background)")
 
-            // Preserve existing focal points across both targets (HOME & LOCK) before wiping
+            // Preserve existing focal points from persistent focal_points table + both targets before wiping
             val existingFocalMap = mutableMapOf<String, Pair<Float, Float>>()
-            db.favoriteDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+            db.focalPointDao().getAllFocalPointsSync().forEach { focal ->
                 existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
             }
+            db.favoriteDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+                existingFocalMap.putIfAbsent(focal.uriString, focal.focalX to focal.focalY)
+            }
             db.scannedImageDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
-                existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
+                existingFocalMap.putIfAbsent(focal.uriString, focal.focalX to focal.focalY)
             }
 
             // 1. Clear current Source

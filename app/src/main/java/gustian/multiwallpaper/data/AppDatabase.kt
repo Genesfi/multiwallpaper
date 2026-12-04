@@ -41,7 +41,21 @@ val MIGRATION_21_22 = object : Migration(21, 22) {
     }
 }
 
-@Database(entities = [FolderEntity::class, FavoriteImageEntity::class, PresetEntity::class, ScannedImageEntity::class, BlacklistedImageEntity::class, RotationHistoryEntity::class, ScheduleEntity::class, CustomPaletteEntity::class], version = 22, exportSchema = false)
+val MIGRATION_22_23 = object : Migration(22, 23) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS focal_points (uriString TEXT NOT NULL, focalX REAL NOT NULL, focalY REAL NOT NULL, updatedTime INTEGER NOT NULL, PRIMARY KEY(uriString))"
+        )
+        db.execSQL(
+            "INSERT OR IGNORE INTO focal_points (uriString, focalX, focalY, updatedTime) SELECT uriString, focalX, focalY, 0 FROM favorites WHERE focalX IS NOT NULL AND focalY IS NOT NULL"
+        )
+        db.execSQL(
+            "INSERT OR IGNORE INTO focal_points (uriString, focalX, focalY, updatedTime) SELECT uriString, focalX, focalY, 0 FROM scanned_images WHERE focalX IS NOT NULL AND focalY IS NOT NULL"
+        )
+    }
+}
+
+@Database(entities = [FolderEntity::class, FavoriteImageEntity::class, PresetEntity::class, ScannedImageEntity::class, BlacklistedImageEntity::class, RotationHistoryEntity::class, ScheduleEntity::class, CustomPaletteEntity::class, FocalPointEntity::class], version = 23, exportSchema = false)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun folderDao(): FolderDao
@@ -52,6 +66,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun rotationHistoryDao(): RotationHistoryDao
     abstract fun scheduleDao(): ScheduleDao
     abstract fun customPaletteDao(): CustomPaletteDao
+    abstract fun focalPointDao(): FocalPointDao
 
     companion object {
         @Volatile
@@ -64,7 +79,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "multi_wallpaper_database"
                 )
-                .addMigrations(MIGRATION_20_21, MIGRATION_21_22)
+                .addMigrations(MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23)
                 .fallbackToDestructiveMigration()
                 .build()
                 INSTANCE = instance

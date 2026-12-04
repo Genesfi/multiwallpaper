@@ -264,12 +264,15 @@ class PresetSwapWidget : AppWidgetProvider() {
                 }
             }
 
-            // Read non-null focal coordinates across both targets (HOME & LOCK) so synced AI crop coordinates survive preset swaps
-            db.favoriteDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+            // Read persistent focal_points + non-null focal coordinates across both targets so AI crop pins survive preset swaps
+            db.focalPointDao().getAllFocalPointsSync().forEach { focal ->
                 existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
             }
+            db.favoriteDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+                existingFocalMap.putIfAbsent(focal.uriString, focal.focalX to focal.focalY)
+            }
             db.scannedImageDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
-                existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
+                existingFocalMap.putIfAbsent(focal.uriString, focal.focalX to focal.focalY)
             }
 
             db.folderDao().deleteAllFolders(targetName)

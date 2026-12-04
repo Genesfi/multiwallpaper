@@ -40,6 +40,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val scheduleDao = db.scheduleDao()
     private val presetMutex = Mutex()
     private val customPaletteDao = db.customPaletteDao()
+    private val focalPointDao = db.focalPointDao()
 
     private val _settingsTarget = MutableStateFlow(SettingTarget.HOME)
     val settingsTarget = _settingsTarget.asStateFlow()
@@ -707,7 +708,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun resolveFocalPoint(uriString: String, targetName: String): FocalPointProjection? {
-        return scannedImageDao.getFocalPointAnyTarget(uriString, targetName)
+        return focalPointDao.getFocalPoint(uriString)
+            ?: scannedImageDao.getFocalPointAnyTarget(uriString, targetName)
             ?: favoriteDao.getFocalPointAnyTarget(uriString, targetName)
     }
 
@@ -717,6 +719,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             focalMap[focal.uriString] = focal.focalX to focal.focalY
         }
         scannedImageDao.getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+            focalMap[focal.uriString] = focal.focalX to focal.focalY
+        }
+        focalPointDao.getAllFocalPointsSync().forEach { focal ->
             focalMap[focal.uriString] = focal.focalX to focal.focalY
         }
         return focalMap
@@ -1628,6 +1633,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             val scannedImageListAdapter = moshi.adapter<List<ScannedImageEntity>>(com.squareup.moshi.Types.newParameterizedType(List::class.java, ScannedImageEntity::class.java))
             val paletteListAdapter = moshi.adapter<List<CustomPaletteEntity>>(com.squareup.moshi.Types.newParameterizedType(List::class.java, CustomPaletteEntity::class.java))
             val blacklistedListAdapter = moshi.adapter<List<BlacklistedImageEntity>>(com.squareup.moshi.Types.newParameterizedType(List::class.java, BlacklistedImageEntity::class.java))
+            val focalPointListAdapter = moshi.adapter<List<FocalPointEntity>>(com.squareup.moshi.Types.newParameterizedType(List::class.java, FocalPointEntity::class.java))
 
             val root = org.json.JSONObject()
             root.put("backup_version", 2)
@@ -1653,8 +1659,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             val palettes = customPaletteDao.getPalettesByType("DUOTONE").first() + 
                            customPaletteDao.getPalettesByType("TRITONE").first()
             val blacklisted = blacklistedDao.getAllBlacklistedSync()
+            val focalPoints = focalPointDao.getAllEntitiesSync()
             globalObj.put("palettes", org.json.JSONArray(paletteListAdapter.toJson(palettes)))
             globalObj.put("blacklisted", org.json.JSONArray(blacklistedListAdapter.toJson(blacklisted)))
+            globalObj.put("focal_points", org.json.JSONArray(focalPointListAdapter.toJson(focalPoints)))
             root.put("global", globalObj)
 
             root.toString(2)
@@ -1708,6 +1716,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             if (restored.isNotEmpty()) {
                                 blacklistedDao.insertBlacklistAll(restored)
+                            }
+                        }
+
+                        (globalMap["focal_points"] as? List<*>)?.let { list ->
+                            val adapter = moshi.adapter(FocalPointEntity::class.java)
+                            val restored = list.mapNotNull { item ->
+                                adapter.fromJson(moshi.adapter(Any::class.java).toJson(item))
+                            }
+                            if (restored.isNotEmpty()) {
+                                focalPointDao.upsertAll(restored)
                             }
                         }
                     }
@@ -1819,6 +1837,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (entities.isNotEmpty()) {
                 scannedImageDao.insertImages(entities)
+                val restoredFocals = entities.mapNotNull { e ->
+                    if (e.focalX != null && e.focalY != null) {
+                        FocalPointEntity(e.uriString, e.focalX, e.focalY)
+                    } else null
+                }
+                if (restoredFocals.isNotEmpty()) focalPointDao.upsertAll(restoredFocals)
             }
         }
     }
