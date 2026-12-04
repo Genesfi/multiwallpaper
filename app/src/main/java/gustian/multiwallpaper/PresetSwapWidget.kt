@@ -264,8 +264,11 @@ class PresetSwapWidget : AppWidgetProvider() {
                 }
             }
 
-            // Read ONLY rows with non-null focal coordinates instead of loading 20k full entities
-            db.scannedImageDao().getNonNullFocalPoints(targetName).forEach { focal ->
+            // Read non-null focal coordinates across both targets (HOME & LOCK) so synced AI crop coordinates survive preset swaps
+            db.favoriteDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+                existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
+            }
+            db.scannedImageDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
                 existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
             }
 
@@ -278,7 +281,14 @@ class PresetSwapWidget : AppWidgetProvider() {
                 val favType = Types.newParameterizedType(List::class.java, FavoriteImageEntity::class.java)
                 val favs = moshi.adapter<List<FavoriteImageEntity>>(favType).fromJson(nextPreset.favoriteData)
                 if (favs != null) {
-                    val updatedFavs = favs.map { it.copy(target = targetName) }
+                    val updatedFavs = favs.map { fav ->
+                        val knownFocal = existingFocalMap[fav.uriString]
+                        fav.copy(
+                            target = targetName,
+                            focalX = knownFocal?.first ?: fav.focalX,
+                            focalY = knownFocal?.second ?: fav.focalY
+                        )
+                    }
                     db.favoriteDao().insertFavorites(updatedFavs)
                     favoriteCount = updatedFavs.size
                     updatedFavs.forEach { fav ->

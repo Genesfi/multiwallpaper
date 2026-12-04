@@ -706,6 +706,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _selectedGalleryUris.value = emptySet()
     }
 
+    private suspend fun resolveFocalPoint(uriString: String, targetName: String): FocalPointProjection? {
+        return scannedImageDao.getFocalPointAnyTarget(uriString, targetName)
+            ?: favoriteDao.getFocalPointAnyTarget(uriString, targetName)
+    }
+
+    private suspend fun collectSyncedFocalMap(targetName: String): MutableMap<String, Pair<Float, Float>> {
+        val focalMap = mutableMapOf<String, Pair<Float, Float>>()
+        favoriteDao.getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+            focalMap[focal.uriString] = focal.focalX to focal.focalY
+        }
+        scannedImageDao.getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+            focalMap[focal.uriString] = focal.focalX to focal.focalY
+        }
+        return focalMap
+    }
+
     fun addSelectedToFavorites() {
         viewModelScope.launch(Dispatchers.IO) {
             val targetName = _settingsTarget.value.name
@@ -715,7 +731,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             images.forEach { img ->
                 if (!img.isFavorite) {
                     val cachedFocal = if (img.focalX == null || img.focalY == null) {
-                        scannedImageDao.getFocalPoint(img.uriString, targetName)
+                        resolveFocalPoint(img.uriString, targetName)
                     } else null
                     favoriteDao.insertFavorite(
                         FavoriteImageEntity(
@@ -753,7 +769,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 folderImages.forEach { img ->
                     val cachedFocal = if (img.focalX == null || img.focalY == null) {
-                        scannedImageDao.getFocalPoint(img.uriString, targetName)
+                        resolveFocalPoint(img.uriString, targetName)
                     } else null
                     favoriteDao.insertFavorite(
                         FavoriteImageEntity(
@@ -1286,28 +1302,26 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             forceRefresh = forceRefresh
         ) ?: return null
         if (forceRefresh) {
-            broadcastFocalPointUpdated(uriString, targetName, focal.x, focal.y)
+            broadcastFocalPointUpdated(uriString, focal.x, focal.y)
         }
         return focal.x to focal.y
     }
 
     fun updateManualFocalPoint(uriString: String, x: Float, y: Float) {
-        val targetName = _settingsTarget.value.name
         val cx = x.coerceIn(0.05f, 0.95f)
         val cy = y.coerceIn(0.05f, 0.95f)
         viewModelScope.launch(Dispatchers.IO) {
-            SmartCropEngine.saveManualFocalPoint(uriString, targetName, cx, cy, getApplication())
-            broadcastFocalPointUpdated(uriString, targetName, cx, cy)
+            SmartCropEngine.saveManualFocalPoint(uriString, cx, cy, getApplication())
+            broadcastFocalPointUpdated(uriString, cx, cy)
         }
     }
 
-    private fun broadcastFocalPointUpdated(uriString: String, targetName: String, x: Float, y: Float) {
+    private fun broadcastFocalPointUpdated(uriString: String, x: Float, y: Float) {
         val app = getApplication<Application>()
         app.sendBroadcast(
             Intent("gustian.multiwallpaper.FOCAL_POINT_UPDATED").apply {
                 setPackage(app.packageName)
                 putExtra("uriString", uriString)
-                putExtra("target", targetName)
                 putExtra("focalX", x)
                 putExtra("focalY", y)
             }
@@ -1365,6 +1379,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                             .find { it.id == preset.id } ?: preset
                         currentPrefs?.edit()?.putString("active_preset_name", activeTargetPreset.name)?.apply()
                         _activePresetName.value = activeTargetPreset.name
+                        val existingPresetFocalMap = collectSyncedFocalMap(targetName)
+
                         folderDao.deleteAllFolders(targetName)
                         favoriteDao.deleteAllFavorites(targetName)
                         // Preserve existing global blacklist and merge preset blacklist entries below
@@ -1380,7 +1396,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
                         val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
 
-                        // Restore Favorites
+                        // Restore Favorites (preserving synced focal coordinates if already pinned/detected)
                         var favoriteCount = 0
                         try {
                             val favType = com.squareup.moshi.Types.newParameterizedType(List::class.java, FavoriteImageEntity::class.java)
@@ -1388,7 +1404,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                             val favs = favAdapter.fromJson(activeTargetPreset.favoriteData)
 
                             if (favs != null) {
-                                val updatedFavs = favs.map { it.copy(target = targetName) }
+                                val updatedFavs = favs.map { fav ->
+                                    val knownFocal = existingPresetFocalMap[fav.uriString]
+                                    fav.copy(
+                                        target = targetName,
+                                        focalX = knownFocal?.first ?: fav.focalX,
+                                        focalY = knownFocal?.second ?: fav.focalY
+                                    )
+                                }
                                 favoriteDao.insertFavorites(updatedFavs)
                                 favoriteCount = favs.size
                             }
@@ -1437,22 +1460,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val foldersList = folderDao.getAllFoldersSync(targetName)
         val tempImages = mutableListOf<WallpaperImg>()
 
-        // Preserve existing focal points so rescanning never wipes AI Face coordinates
+        // Preserve existing focal points across BOTH targets (HOME & LOCK) so rescanning never wipes AI Face coordinates
         val existingScanned = scannedImageDao.getAllImagesSync(targetName)
-        val existingFocalMap = mutableMapOf<String, Pair<Float, Float>>()
-        existingScanned.forEach { entity ->
-            if (entity.focalX != null && entity.focalY != null) {
-                existingFocalMap[entity.uriString] = entity.focalX to entity.focalY
-            }
-        }
+        val existingFocalMap = collectSyncedFocalMap(targetName)
 
         // Deep-Sync: Get all current entries to verify disk existence
         val favoriteEntities = favoriteDao.getAllFavoritesSync(targetName)
-        favoriteEntities.forEach { fav ->
-            if (fav.focalX != null && fav.focalY != null && !existingFocalMap.containsKey(fav.uriString)) {
-                existingFocalMap[fav.uriString] = fav.focalX to fav.focalY
-            }
-        }
 
         val blacklistedEntities = blacklistedDao.getAllBlacklistedSync()
 
@@ -1992,7 +2005,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 favoriteDao.deleteFavoriteByUri(img.uriString, targetName)
             } else {
                 val cachedFocal = if (img.focalX == null || img.focalY == null) {
-                    scannedImageDao.getFocalPoint(img.uriString, targetName)
+                    resolveFocalPoint(img.uriString, targetName)
                 } else null
                 favoriteDao.insertFavorite(
                     FavoriteImageEntity(

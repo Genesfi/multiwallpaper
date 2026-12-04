@@ -92,6 +92,12 @@ interface FavoriteDao {
     @Query("SELECT focalX, focalY FROM favorites WHERE uriString = :uriString AND target = :target LIMIT 1")
     suspend fun getFocalPoint(uriString: String, target: String): FocalPointProjection?
 
+    @Query("SELECT focalX, focalY FROM favorites WHERE uriString = :uriString AND focalX IS NOT NULL AND focalY IS NOT NULL ORDER BY CASE WHEN target = :preferredTarget THEN 0 ELSE 1 END LIMIT 1")
+    suspend fun getFocalPointAnyTarget(uriString: String, preferredTarget: String): FocalPointProjection?
+
+    @Query("SELECT uriString, focalX, focalY FROM favorites WHERE focalX IS NOT NULL AND focalY IS NOT NULL ORDER BY CASE WHEN target = :preferredTarget THEN 1 ELSE 0 END ASC")
+    suspend fun getNonNullFocalPointsAllTargets(preferredTarget: String): List<ScannedFocalProjection>
+
     @Query("""
         WITH RankedFavorites AS (
             SELECT *, 
@@ -109,6 +115,9 @@ interface FavoriteDao {
 
     @Query("UPDATE favorites SET focalX = :x, focalY = :y WHERE uriString = :uriString AND target = :target")
     suspend fun updateFocalPoint(uriString: String, target: String, x: Float, y: Float)
+
+    @Query("UPDATE favorites SET focalX = :x, focalY = :y WHERE uriString = :uriString")
+    suspend fun updateFocalPointAllTargets(uriString: String, x: Float, y: Float)
 }
 
 data class FocalPointProjection(val focalX: Float?, val focalY: Float?)
@@ -165,6 +174,9 @@ interface ScannedImageDao {
     @Query("SELECT focalX, focalY FROM scanned_images WHERE uriString = :uriString AND target = :target LIMIT 1")
     suspend fun getFocalPoint(uriString: String, target: String): FocalPointProjection?
 
+    @Query("SELECT focalX, focalY FROM scanned_images WHERE uriString = :uriString AND focalX IS NOT NULL AND focalY IS NOT NULL ORDER BY CASE WHEN target = :preferredTarget THEN 0 ELSE 1 END LIMIT 1")
+    suspend fun getFocalPointAnyTarget(uriString: String, preferredTarget: String): FocalPointProjection?
+
     @Query("""
         WITH RankedImages AS (
             SELECT *, 
@@ -183,8 +195,14 @@ interface ScannedImageDao {
     @Query("UPDATE scanned_images SET focalX = :x, focalY = :y WHERE uriString = :uriString AND target = :target")
     suspend fun updateFocalPoint(uriString: String, target: String, x: Float, y: Float)
 
+    @Query("UPDATE scanned_images SET focalX = :x, focalY = :y WHERE uriString = :uriString")
+    suspend fun updateFocalPointAllTargets(uriString: String, x: Float, y: Float)
+
     @Query("SELECT uriString, focalX, focalY FROM scanned_images WHERE target = :target AND focalX IS NOT NULL AND focalY IS NOT NULL")
     suspend fun getNonNullFocalPoints(target: String): List<ScannedFocalProjection>
+
+    @Query("SELECT uriString, focalX, focalY FROM scanned_images WHERE focalX IS NOT NULL AND focalY IS NOT NULL ORDER BY CASE WHEN target = :preferredTarget THEN 1 ELSE 0 END ASC")
+    suspend fun getNonNullFocalPointsAllTargets(preferredTarget: String): List<ScannedFocalProjection>
 }
 
 @Dao

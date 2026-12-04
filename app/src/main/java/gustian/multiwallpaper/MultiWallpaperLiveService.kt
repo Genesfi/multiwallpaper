@@ -132,15 +132,12 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         }
                         "gustian.multiwallpaper.FOCAL_POINT_UPDATED" -> {
                             val uriString = intent.getStringExtra("uriString") ?: return
-                            val target = intent.getStringExtra("target")
                             val fx = intent.getFloatExtra("focalX", Float.NaN)
                             val fy = intent.getFloatExtra("focalY", Float.NaN)
                             if (fx.isNaN() || fy.isNaN()) return
                             synchronized(engines) {
                                 engines.forEach { engine ->
-                                    if (target == null || engine.engineTarget == target) {
-                                        engine.updateCachedFocalPoint(uriString, fx, fy)
-                                    }
+                                    engine.updateCachedFocalPoint(uriString, fx, fy)
                                 }
                             }
                         }
@@ -654,10 +651,13 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
             Log.d("MultiWallpaper", "Service loading preset: ${preset.name} (Background)")
 
-            // Preserve existing focal points before wiping scanned_images
+            // Preserve existing focal points across both targets (HOME & LOCK) before wiping
             val existingFocalMap = mutableMapOf<String, Pair<Float, Float>>()
-            db.scannedImageDao().getAllImagesSync(targetName).forEach { e ->
-                if (e.focalX != null && e.focalY != null) existingFocalMap[e.uriString] = e.focalX to e.focalY
+            db.favoriteDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+                existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
+            }
+            db.scannedImageDao().getNonNullFocalPointsAllTargets(targetName).forEach { focal ->
+                existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
             }
 
             // 1. Clear current Source
@@ -682,7 +682,14 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                 val adapter = moshi.adapter<List<gustian.multiwallpaper.data.FavoriteImageEntity>>(type)
                 val favs = adapter.fromJson(preset.favoriteData)
                 if (favs != null) {
-                    val updatedFavs = favs.map { it.copy(target = targetName) }
+                    val updatedFavs = favs.map { fav ->
+                        val knownFocal = existingFocalMap[fav.uriString]
+                        fav.copy(
+                            target = targetName,
+                            focalX = knownFocal?.first ?: fav.focalX,
+                            focalY = knownFocal?.second ?: fav.focalY
+                        )
+                    }
                     db.favoriteDao().insertFavorites(updatedFavs)
                     updatedFavs.forEach { fav ->
                         if (fav.focalX != null && fav.focalY != null && !existingFocalMap.containsKey(fav.uriString)) {
