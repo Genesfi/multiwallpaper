@@ -113,6 +113,8 @@ interface FavoriteDao {
 
 data class FocalPointProjection(val focalX: Float?, val focalY: Float?)
 
+data class ScannedFocalProjection(val uriString: String, val focalX: Float, val focalY: Float)
+
 @Dao
 interface ScannedImageDao {
     @Query("SELECT * FROM scanned_images WHERE target = :target")
@@ -180,6 +182,9 @@ interface ScannedImageDao {
 
     @Query("UPDATE scanned_images SET focalX = :x, focalY = :y WHERE uriString = :uriString AND target = :target")
     suspend fun updateFocalPoint(uriString: String, target: String, x: Float, y: Float)
+
+    @Query("SELECT uriString, focalX, focalY FROM scanned_images WHERE target = :target AND focalX IS NOT NULL AND focalY IS NOT NULL")
+    suspend fun getNonNullFocalPoints(target: String): List<ScannedFocalProjection>
 }
 
 @Dao

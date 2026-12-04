@@ -25,36 +25,49 @@ import gustian.multiwallpaper.data.ScannedImageEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Home-screen widget providing 1-tap cycling through saved presets independently for Home & Lock.
- * Displays an instant loading spinner while large (e.g. 20k) preset folders finish indexing,
- * and broadcasts a reload after the first batch so the wallpaper switches nearly immediately.
+ * Keeps goAsync() strictly limited to the fast metadata swap (<100ms) to avoid Broadcast ANRs,
+ * reads only non-null focal points from Room, and serializes 20k background scans in 2000-row batches.
  */
 class PresetSwapWidget : AppWidgetProvider() {
+
+    private data class PreparedPresetSwap(
+        val targetName: String,
+        val presetName: String,
+        val folderEntities: List<FolderEntity>,
+        val existingFocalMap: Map<String, Pair<Float, Float>>
+    )
 
     companion object {
         const val ACTION_SWAP_HOME_PRESET = "gustian.multiwallpaper.ACTION_SWAP_HOME_PRESET"
         const val ACTION_SWAP_LOCK_PRESET = "gustian.multiwallpaper.ACTION_SWAP_LOCK_PRESET"
 
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val scanDispatcher = Dispatchers.IO.limitedParallelism(1)
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val jobLock = Any()
         private val activeJobs = ConcurrentHashMap<String, Job>()
         private val loadingTargets = ConcurrentHashMap.newKeySet<String>()
         private val loadingLabels = ConcurrentHashMap<String, String>()
         private val dbWriteMutex = Mutex()
+        private val scanSerializerMutex = Mutex()
         private val moshi by lazy {
             Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
         }
@@ -147,14 +160,33 @@ class PresetSwapWidget : AppWidgetProvider() {
         synchronized(jobLock) {
             val previousJob = activeJobs[targetName]
             newJob = widgetScope.launch {
+                // Phase 1 runs fast (<100ms) and releases BroadcastReceiver goAsync() immediately
+                // so Android never triggers a 10s Broadcast ANR when indexing 20k+ media presets.
+                val prepared = try {
+                    swapPresetMetadata(appContext, targetName)
+                } catch (e: Exception) {
+                    Log.e("PresetSwapWidget", "Failed to swap preset metadata for $targetName", e)
+                    showToast(appContext, "Failed to switch preset")
+                    null
+                } finally {
+                    pendingResult.finish()
+                }
+
                 try {
                     previousJob?.cancelAndJoin()
-                    swapToNextPreset(appContext, targetName)
+                    if (prepared != null) {
+                        scanSerializerMutex.withLock {
+                            ensureActive()
+                            kotlinx.coroutines.withContext(scanDispatcher) {
+                                indexPresetFoldersAndReload(appContext, prepared)
+                            }
+                        }
+                    }
                 } catch (_: CancellationException) {
                     // Superseded cleanly by a newer tap on the same target
                 } catch (e: Exception) {
-                    Log.e("PresetSwapWidget", "Failed to swap preset for $targetName", e)
-                    showToast(appContext, "Failed to switch preset")
+                    Log.e("PresetSwapWidget", "Failed to index preset folders for $targetName", e)
+                    showToast(appContext, "Failed to load preset media")
                 } finally {
                     synchronized(jobLock) {
                         if (activeJobs[targetName] === newJob) {
@@ -164,7 +196,6 @@ class PresetSwapWidget : AppWidgetProvider() {
                             updateAllWidgets(appContext)
                         }
                     }
-                    pendingResult.finish()
                 }
             }
             activeJobs[targetName] = newJob
@@ -177,7 +208,7 @@ class PresetSwapWidget : AppWidgetProvider() {
         }
     }
 
-    private suspend fun swapToNextPreset(context: Context, targetName: String) = coroutineScope {
+    private suspend fun swapPresetMetadata(context: Context, targetName: String): PreparedPresetSwap? {
         val prefsName = if (targetName == "LOCK") "multi_wallpaper_prefs_lock" else "multi_wallpaper_prefs"
         val targetLabel = if (targetName == "LOCK") "Lock" else "Home"
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
@@ -190,14 +221,13 @@ class PresetSwapWidget : AppWidgetProvider() {
 
         if (presets.isEmpty()) {
             showToast(context, "No saved presets for $targetLabel")
-            return@coroutineScope
+            return null
         }
 
         val currentActiveName = prefs.getString("active_preset_name", null)
         val currentIdx = presets.indexOfFirst { it.name == currentActiveName }
         val nextPreset = if (currentIdx == -1) presets[0] else presets[(currentIdx + 1) % presets.size]
 
-        // Immediately show the chosen preset name alongside the spinner and notify via Toast
         loadingLabels[targetName] = nextPreset.name
         updateAllWidgets(context)
 
@@ -215,8 +245,6 @@ class PresetSwapWidget : AppWidgetProvider() {
         }
 
         dbWriteMutex.withLock {
-            ensureActive()
-
             // Preserve unsaved edits on outgoing active preset without changing its id/createdTime
             if (!currentActiveName.isNullOrBlank() && currentActiveName != "System_AutoBackup" && nextPreset.name != currentActiveName) {
                 val outgoing = presets.find { it.name == currentActiveName }
@@ -236,10 +264,9 @@ class PresetSwapWidget : AppWidgetProvider() {
                 }
             }
 
-            db.scannedImageDao().getAllImagesSync(targetName).forEach { entity ->
-                if (entity.focalX != null && entity.focalY != null) {
-                    existingFocalMap[entity.uriString] = entity.focalX to entity.focalY
-                }
+            // Read ONLY rows with non-null focal coordinates instead of loading 20k full entities
+            db.scannedImageDao().getNonNullFocalPoints(targetName).forEach { focal ->
+                existingFocalMap[focal.uriString] = focal.focalX to focal.focalY
             }
 
             db.folderDao().deleteAllFolders(targetName)
@@ -291,9 +318,27 @@ class PresetSwapWidget : AppWidgetProvider() {
             else "$targetLabel Preset: ${nextPreset.name}"
         )
 
+        return PreparedPresetSwap(
+            targetName = targetName,
+            presetName = nextPreset.name,
+            folderEntities = folderEntities,
+            existingFocalMap = existingFocalMap
+        )
+    }
+
+    private suspend fun indexPresetFoldersAndReload(
+        context: Context,
+        prepared: PreparedPresetSwap
+    ) = coroutineScope {
+        val targetName = prepared.targetName
+        val prefsName = if (targetName == "LOCK") "multi_wallpaper_prefs_lock" else "multi_wallpaper_prefs"
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val db = AppDatabase.getDatabase(context)
+
         val blacklistedUris = db.blacklistedDao().getAllBlacklistedSync().map { it.uriString }.toSet()
-        val batchBuffer = ArrayList<ScannedImageEntity>(500)
+        val batchBuffer = ArrayList<ScannedImageEntity>(2000)
         var flushedInitialBatch = false
+        var seenCount = 0
 
         suspend fun flushBatch(triggerImmediateSwap: Boolean) {
             dbWriteMutex.withLock {
@@ -315,27 +360,32 @@ class PresetSwapWidget : AppWidgetProvider() {
                         putExtra("target", targetName)
                     }
                 )
+            } else {
+                // Brief breather between 2000-row WAL commits so launcher & wallpaper stay responsive
+                delay(15L)
             }
         }
 
-        // Fast threshold of 150 items triggers wallpaper rotation quickly on 20k presets,
-        // while subsequent chunks of 500 populate the rest without blocking the UI.
         suspend fun appendItem(item: ScannedImageEntity) {
             ensureActive()
             batchBuffer.add(item)
-            val threshold = if (!flushedInitialBatch) 150 else 500
+            seenCount++
+            if ((seenCount and 255) == 0) {
+                yield()
+            }
+            val threshold = if (!flushedInitialBatch) 120 else 2000
             if (batchBuffer.size >= threshold) {
                 flushBatch(triggerImmediateSwap = !flushedInitialBatch)
             }
         }
 
-        for (folder in folderEntities) {
+        for (folder in prepared.folderEntities) {
             ensureActive()
             val uri = Uri.parse(folder.uriString)
             if (uri.scheme == "file") {
                 val dir = uri.path?.let { File(it) }
                 if (dir != null && dir.exists() && dir.isDirectory) {
-                    for (f in dir.walkTopDown()) {
+                    for (f in dir.walkTopDown().onEnter { !it.name.startsWith(".") }) {
                         ensureActive()
                         if (f.isFile) {
                             val lower = f.name.lowercase()
@@ -344,11 +394,12 @@ class PresetSwapWidget : AppWidgetProvider() {
                             if (isImg || isVid) {
                                 val uStr = Uri.fromFile(f).toString()
                                 if (!blacklistedUris.contains(uStr)) {
-                                    val focal = existingFocalMap[uStr]
+                                    val focal = prepared.existingFocalMap[uStr]
+                                    val parentFolderUri = f.parentFile?.let { Uri.fromFile(it).toString() } ?: folder.uriString
                                     appendItem(
                                         ScannedImageEntity(
                                             uriString = uStr,
-                                            folderUriString = folder.uriString,
+                                            folderUriString = parentFolderUri,
                                             displayName = f.name,
                                             target = targetName,
                                             dateModified = f.lastModified(),
@@ -363,18 +414,16 @@ class PresetSwapWidget : AppWidgetProvider() {
                     }
                 }
             } else {
-                scanSafFolder(context, uri, targetName, blacklistedUris, existingFocalMap) { item ->
+                scanSafFolder(context, uri, targetName, blacklistedUris, prepared.existingFocalMap) { item ->
                     appendItem(item)
                 }
             }
         }
 
-        // Flush remaining items (or empty preset clear)
         val neverTriggeredSwap = !flushedInitialBatch
         if (batchBuffer.isNotEmpty() || neverTriggeredSwap) {
             flushBatch(triggerImmediateSwap = neverTriggeredSwap)
         } else {
-            // Refresh service pool quietly now that all 20k items are indexed
             prefs.edit().putBoolean("force_reload_trigger", true).apply()
         }
     }

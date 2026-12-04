@@ -1280,14 +1280,33 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             scope = viewModelScope,
             forceRefresh = forceRefresh
         ) ?: return null
+        if (forceRefresh) {
+            broadcastFocalPointUpdated(uriString, targetName, focal.x, focal.y)
+        }
         return focal.x to focal.y
     }
 
     fun updateManualFocalPoint(uriString: String, x: Float, y: Float) {
         val targetName = _settingsTarget.value.name
+        val cx = x.coerceIn(0.05f, 0.95f)
+        val cy = y.coerceIn(0.05f, 0.95f)
         viewModelScope.launch(Dispatchers.IO) {
-            SmartCropEngine.saveManualFocalPoint(uriString, targetName, x, y, getApplication())
+            SmartCropEngine.saveManualFocalPoint(uriString, targetName, cx, cy, getApplication())
+            broadcastFocalPointUpdated(uriString, targetName, cx, cy)
         }
+    }
+
+    private fun broadcastFocalPointUpdated(uriString: String, targetName: String, x: Float, y: Float) {
+        val app = getApplication<Application>()
+        app.sendBroadcast(
+            Intent("gustian.multiwallpaper.FOCAL_POINT_UPDATED").apply {
+                setPackage(app.packageName)
+                putExtra("uriString", uriString)
+                putExtra("target", targetName)
+                putExtra("focalX", x)
+                putExtra("focalY", y)
+            }
+        )
     }
 
     fun setGallerySearchQuery(query: String) {

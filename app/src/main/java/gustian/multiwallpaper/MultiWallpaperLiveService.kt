@@ -119,22 +119,40 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
         if (scheduleReloadReceiver == null) {
             scheduleReloadReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    if (intent?.action == "gustian.multiwallpaper.PRESET_SWAPPED") {
-                        val target = intent.getStringExtra("target")
-                        synchronized(engines) {
-                            engines.forEach { engine ->
-                                if (target == null || engine.engineTarget == target) {
-                                    engine.reloadAfterPresetSwap()
+                    when (intent?.action) {
+                        "gustian.multiwallpaper.PRESET_SWAPPED" -> {
+                            val target = intent.getStringExtra("target")
+                            synchronized(engines) {
+                                engines.forEach { engine ->
+                                    if (target == null || engine.engineTarget == target) {
+                                        engine.reloadAfterPresetSwap()
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        synchronized(engines) { engines.forEach { it.checkSchedules() } }
+                        "gustian.multiwallpaper.FOCAL_POINT_UPDATED" -> {
+                            val uriString = intent.getStringExtra("uriString") ?: return
+                            val target = intent.getStringExtra("target")
+                            val fx = intent.getFloatExtra("focalX", Float.NaN)
+                            val fy = intent.getFloatExtra("focalY", Float.NaN)
+                            if (fx.isNaN() || fy.isNaN()) return
+                            synchronized(engines) {
+                                engines.forEach { engine ->
+                                    if (target == null || engine.engineTarget == target) {
+                                        engine.updateCachedFocalPoint(uriString, fx, fy)
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            synchronized(engines) { engines.forEach { it.checkSchedules() } }
+                        }
                     }
                 }
             }
             val filter = IntentFilter("gustian.multiwallpaper.RELOAD_SCHEDULES").apply {
                 addAction("gustian.multiwallpaper.PRESET_SWAPPED")
+                addAction("gustian.multiwallpaper.FOCAL_POINT_UPDATED")
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(scheduleReloadReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -312,6 +330,27 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             updateSettings()
             loadWallpapersForPages()
             rotateWallpapers()
+        }
+
+        fun updateCachedFocalPoint(uriString: String, focalX: Float, focalY: Float) {
+            val newFocal = PointF(focalX.coerceIn(0.05f, 0.95f), focalY.coerceIn(0.05f, 0.95f))
+            var updatedAny = false
+            synchronized(bitmapLock) {
+                pageUris.forEach { (pageIdx, pageUri) ->
+                    if (pageUri == uriString && pageScrollOffsets[pageIdx] == null) {
+                        pageFocalPoints[pageIdx] = newFocal
+                        updatedAny = true
+                    }
+                }
+                if (preloadedUri == uriString) {
+                    preloadedFocalPoint = newFocal
+                    updatedAny = true
+                }
+            }
+            if (updatedAny) {
+                needsNodeUpdate = true
+                requestDraw()
+            }
         }
 
         private fun scheduleWallpaperColorUpdate(delayMs: Long = 1050L) {
