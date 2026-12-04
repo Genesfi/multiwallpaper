@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1291,7 +1292,7 @@ fun PresetManagerDialog(
 }
 
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryScreen(viewModel: HomeViewModel) {
     val settingsTarget by viewModel.settingsTarget.collectAsState()
@@ -1343,7 +1344,9 @@ fun GalleryScreen(viewModel: HomeViewModel) {
 
         if (isScanning || isGalleryLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
-        Box(
+        PullToRefreshBox(
+            isRefreshing = isScanning,
+            onRefresh = { viewModel.scanFolders() },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -1362,17 +1365,23 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                     )
                 }
             } else if (allGrouped.isEmpty()) {
-                Text(
-                    text = if (searchQuery.isNotBlank()) "No matches for \"$searchQuery\"" else "No media found",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.align(Alignment.Center)
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (searchQuery.isNotBlank()) "No matches for \"$searchQuery\"" else "No media found • Pull down to rescan",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             } else {
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
-                beyondViewportPageCount = 1,
+                beyondViewportPageCount = 0,
                 userScrollEnabled = true,
                 key = { page -> "page_$page" } // Help Pager keep track
             ) { page ->
@@ -3933,7 +3942,7 @@ fun ImageDetailDialog(
     val removedUris = remember { mutableStateMapOf<String, Boolean>() }
     var fadingOutUri by remember { mutableStateOf<String?>(null) }
     val visibleImages = remember(images, removedUris.keys.toSet()) {
-        images.filter { !removedUris.containsKey(it.uriString) }
+        if (removedUris.isEmpty()) images else images.filter { !removedUris.containsKey(it.uriString) }
     }
 
     val safeInitial = initialIndex.coerceIn(0, (visibleImages.size - 1).coerceAtLeast(0))
@@ -4221,11 +4230,26 @@ fun ImageDetailDialog(
                                     val resolvedItemFocal = detectedFocalCache[itemImg.uriString]
                                         ?: if (itemImg.focalX != null && itemImg.focalY != null) (itemImg.focalX to itemImg.focalY) else null
                                     val zoomScale = maxOf(1.1f, aiZoomSlack)
+                                    var itemAspect by remember(itemImg.uriString) { mutableStateOf<Float?>(null) }
+                                    val itemRequest = remember(itemImg.uriString, context) {
+                                        coil.request.ImageRequest.Builder(context)
+                                            .data(Uri.parse(itemImg.uriString))
+                                            .size(1440, 2560)
+                                            .precision(coil.size.Precision.INEXACT)
+                                            .build()
+                                    }
                                     AsyncImage(
-                                        model = Uri.parse(itemImg.uriString),
+                                        model = itemRequest,
                                         contentDescription = null,
+                                        onSuccess = { state ->
+                                            val sz = state.painter.intrinsicSize
+                                            if (sz.width > 0f && sz.height > 0f) {
+                                                itemAspect = (sz.width / sz.height).coerceIn(0.1f, 8f)
+                                            }
+                                        },
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .aspectRatio(itemAspect ?: 0.72f)
                                             .clipToBounds()
                                             .graphicsLayer {
                                                 if (isSmartPreview && resolvedItemFocal != null) {
@@ -4373,8 +4397,15 @@ fun ImageDetailDialog(
                                 }
                             }
 
+                            val slideImgRequest = remember(img.uriString, context) {
+                                coil.request.ImageRequest.Builder(context)
+                                    .data(Uri.parse(img.uriString))
+                                    .size(1440, 2560)
+                                    .precision(coil.size.Precision.INEXACT)
+                                    .build()
+                            }
                             AsyncImage(
-                                model = Uri.parse(img.uriString),
+                                model = slideImgRequest,
                                 contentDescription = null,
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -4479,7 +4510,7 @@ fun ImageDetailDialog(
                                         .border(1.5.dp, Color.White.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
                                 ) {
                                     AsyncImage(
-                                        model = Uri.parse(img.uriString),
+                                        model = slideImgRequest,
                                         contentDescription = "Live Crop Preview",
                                         modifier = Modifier
                                             .fillMaxSize()

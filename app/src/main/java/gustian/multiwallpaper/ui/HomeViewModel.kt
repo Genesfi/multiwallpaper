@@ -19,6 +19,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,6 +38,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val blacklistedDao = db.blacklistedDao()
     private val historyDao = db.rotationHistoryDao()
     private val scheduleDao = db.scheduleDao()
+    private val presetMutex = Mutex()
     private val customPaletteDao = db.customPaletteDao()
 
     private val _settingsTarget = MutableStateFlow(SettingTarget.HOME)
@@ -1235,11 +1238,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveCurrentAsPreset(name: String) {
         viewModelScope.launch {
-            saveCurrentAsPresetSuspend(name)
-            currentPrefs?.edit()?.putString("active_preset_name", name)?.apply()
-            _activePresetName.value = name
-            gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
-            triggerReload()
+            presetMutex.withLock {
+                saveCurrentAsPresetSuspend(name)
+                currentPrefs?.edit()?.putString("active_preset_name", name)?.apply()
+                _activePresetName.value = name
+                gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
+                triggerReload()
+            }
             withContext(Dispatchers.Main) {
                 Toast.makeText(getApplication(), "Preset '$name' saved", Toast.LENGTH_SHORT).show()
             }
@@ -1346,74 +1351,79 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun loadPreset(preset: PresetEntity) {
         viewModelScope.launch {
             _isLoadingPreset.value = true
-            val targetName = _settingsTarget.value.name
             try {
-                // Auto-save current state to the PREVIOUS active preset before switching
-                _activePresetName.value?.let { activeName ->
-                    saveCurrentAsPresetSuspend(activeName)
-                }
-
-                withContext(Dispatchers.IO) {
-                    currentPrefs?.edit()?.putString("active_preset_name", preset.name)?.apply()
-                    _activePresetName.value = preset.name
-                    folderDao.deleteAllFolders(targetName)
-                    favoriteDao.deleteAllFavorites(targetName)
-                    // Preserve existing global blacklist and merge preset blacklist entries below
-
-                    val folderEntities = preset.folderUris.map { uri ->
-                        val name = try {
-                            val u = Uri.parse(uri)
-                            if (u.scheme == "file") java.io.File(u.path!!).name else Uri.decode(uri).split("/").lastOrNull() ?: "Folder"
-                        } catch (e: Exception) { "Folder" }
-                        FolderEntity(uriString = uri, displayName = name, target = targetName)
+                presetMutex.withLock {
+                    val targetName = _settingsTarget.value.name
+                    // Auto-save current state to the PREVIOUS active preset before switching
+                    _activePresetName.value?.let { activeName ->
+                        saveCurrentAsPresetSuspend(activeName)
                     }
-                    folderDao.insertFolders(folderEntities)
 
-                    val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
+                    withContext(Dispatchers.IO) {
+                        // Fetch latest preset row in case a concurrent save/CloudSync updated it
+                        val activeTargetPreset = presetDao.getAllPresets(targetName).first()
+                            .find { it.id == preset.id } ?: preset
+                        currentPrefs?.edit()?.putString("active_preset_name", activeTargetPreset.name)?.apply()
+                        _activePresetName.value = activeTargetPreset.name
+                        folderDao.deleteAllFolders(targetName)
+                        favoriteDao.deleteAllFavorites(targetName)
+                        // Preserve existing global blacklist and merge preset blacklist entries below
 
-                    // Restore Favorites
-                    var favoriteCount = 0
-                    try {
-                        val favType = com.squareup.moshi.Types.newParameterizedType(List::class.java, FavoriteImageEntity::class.java)
-                        val favAdapter = moshi.adapter<List<FavoriteImageEntity>>(favType)
-                        val favs = favAdapter.fromJson(preset.favoriteData)
-
-                        if (favs != null) {
-                            val updatedFavs = favs.map { it.copy(target = targetName) }
-                            favoriteDao.insertFavorites(updatedFavs)
-                            favoriteCount = favs.size
+                        val folderEntities = activeTargetPreset.folderUris.map { uri ->
+                            val name = try {
+                                val u = Uri.parse(uri)
+                                if (u.scheme == "file") java.io.File(u.path!!).name else Uri.decode(uri).split("/").lastOrNull() ?: "Folder"
+                            } catch (e: Exception) { "Folder" }
+                            FolderEntity(uriString = uri, displayName = name, target = targetName)
                         }
-                    } catch (e: Exception) {
-                        Log.e("HomeViewModel", "Error loading favorites from preset", e)
-                    }
+                        folderDao.insertFolders(folderEntities)
 
-                    // Merge Blacklist from preset (preserving existing global blacklist entries)
-                    try {
-                        preset.blacklistData?.let { blJson ->
-                            val blType = com.squareup.moshi.Types.newParameterizedType(List::class.java, BlacklistedImageEntity::class.java)
-                            val blAdapter = moshi.adapter<List<BlacklistedImageEntity>>(blType)
-                            val bls = blAdapter.fromJson(blJson)
-                            if (!bls.isNullOrEmpty()) {
-                                blacklistedDao.insertBlacklistAll(bls)
+                        val moshi = com.squareup.moshi.Moshi.Builder().add(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory()).build()
+
+                        // Restore Favorites
+                        var favoriteCount = 0
+                        try {
+                            val favType = com.squareup.moshi.Types.newParameterizedType(List::class.java, FavoriteImageEntity::class.java)
+                            val favAdapter = moshi.adapter<List<FavoriteImageEntity>>(favType)
+                            val favs = favAdapter.fromJson(activeTargetPreset.favoriteData)
+
+                            if (favs != null) {
+                                val updatedFavs = favs.map { it.copy(target = targetName) }
+                                favoriteDao.insertFavorites(updatedFavs)
+                                favoriteCount = favs.size
+                            }
+                        } catch (e: Exception) {
+                            Log.e("HomeViewModel", "Error loading favorites from preset", e)
+                        }
+
+                        // Merge Blacklist from preset (preserving existing global blacklist entries)
+                        try {
+                            activeTargetPreset.blacklistData?.let { blJson ->
+                                val blType = com.squareup.moshi.Types.newParameterizedType(List::class.java, BlacklistedImageEntity::class.java)
+                                val blAdapter = moshi.adapter<List<BlacklistedImageEntity>>(blType)
+                                val bls = blAdapter.fromJson(blJson)
+                                if (!bls.isNullOrEmpty()) {
+                                    blacklistedDao.insertBlacklistAll(bls)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e("HomeViewModel", "Error loading blacklist from preset", e)
+                        }
+
+                        // Auto-Fallback: If preset has no favorites, disable "Use Favorites Only"
+                        if (favoriteCount == 0 && _useFavoritesOnly.value) {
+                            setUseFavoritesOnly(false)
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(getApplication(), "Favorites Only turned OFF (No favorites in preset)", Toast.LENGTH_SHORT).show()
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.e("HomeViewModel", "Error loading blacklist from preset", e)
-                    }
 
-                    // Auto-Fallback: If preset has no favorites, disable "Use Favorites Only"
-                    if (favoriteCount == 0 && _useFavoritesOnly.value) {
-                        setUseFavoritesOnly(false)
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(getApplication(), "Favorites Only turned OFF (No favorites in preset)", Toast.LENGTH_SHORT).show()
-                        }
+                        // Re-scan to update cached images for the new preset folders
+                        scanFoldersSync()
                     }
-                    
-                    // Re-scan to update cached images for the new preset folders
-                    scanFoldersSync()
+                    triggerReload()
+                    gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
                 }
-                triggerReload()
-                gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
             } finally {
                 _isLoadingPreset.value = false
             }
@@ -1887,80 +1897,89 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addFolders(uris: List<Uri>) {
         viewModelScope.launch(Dispatchers.IO) {
-            val targetName = _settingsTarget.value.name
-            val contentResolver = getApplication<Application>().contentResolver
-            val currentFolderUris = folderDao.getAllFoldersSync(targetName).map { it.uriString }.toSet()
-            val foldersToInsert = mutableListOf<FolderEntity>()
+            val addedCount = presetMutex.withLock {
+                val targetName = _settingsTarget.value.name
+                val contentResolver = getApplication<Application>().contentResolver
+                val currentFolderUris = folderDao.getAllFoldersSync(targetName).map { it.uriString }.toSet()
+                val foldersToInsert = mutableListOf<FolderEntity>()
 
-            uris.forEach { uri ->
-                try {
-                    val uriStr = uri.toString()
-                    if (currentFolderUris.contains(uriStr)) return@forEach // Skip duplicates
+                uris.forEach { uri ->
+                    try {
+                        val uriStr = uri.toString()
+                        if (currentFolderUris.contains(uriStr)) return@forEach // Skip duplicates
 
-                    var displayName = "Folder"
-                    if (uri.scheme == "file") {
-                        displayName = java.io.File(uri.path ?: "").name
-                    } else {
-                        contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        val documentId = DocumentsContract.getTreeDocumentId(uri)
-                        val documentUri = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
-                        val cursor = contentResolver.query(
-                            documentUri,
-                            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-                            null, null, null
-                        )
-                        cursor?.use { c -> if (c.moveToFirst()) displayName = c.getString(0) ?: "Folder" }
+                        var displayName = "Folder"
+                        if (uri.scheme == "file") {
+                            displayName = java.io.File(uri.path ?: "").name
+                        } else {
+                            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            val documentId = DocumentsContract.getTreeDocumentId(uri)
+                            val documentUri = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
+                            val cursor = contentResolver.query(
+                                documentUri,
+                                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                                null, null, null
+                            )
+                            cursor?.use { c -> if (c.moveToFirst()) displayName = c.getString(0) ?: "Folder" }
+                        }
+                        foldersToInsert.add(FolderEntity(uriString = uri.toString(), displayName = displayName, target = targetName))
+                    } catch (e: Exception) {
+                        Log.e("HomeViewModel", "Prepare folder fail: $uri", e)
                     }
-                    foldersToInsert.add(FolderEntity(uriString = uri.toString(), displayName = displayName, target = targetName))
-                } catch (e: Exception) {
-                    Log.e("HomeViewModel", "Prepare folder fail: $uri", e)
                 }
-            }
 
-            if (foldersToInsert.isNotEmpty()) {
-                folderDao.insertFolders(foldersToInsert)
+                if (foldersToInsert.isNotEmpty()) {
+                    folderDao.insertFolders(foldersToInsert)
+                }
+                foldersToInsert.size
             }
 
             withContext(Dispatchers.Main) {
-                Toast.makeText(getApplication(), "${foldersToInsert.size} folders added!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(getApplication(), "$addedCount folders added!", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     fun deleteFolder(folder: FolderEntity) {
         viewModelScope.launch(Dispatchers.IO) {
-            val targetName = _settingsTarget.value.name
-            folderDao.deleteFolder(folder)
-            favoriteDao.deleteFavoritesByFolderUri(folder.uriString, targetName)
+            presetMutex.withLock {
+                val targetName = _settingsTarget.value.name
+                folderDao.deleteFolder(folder)
+                favoriteDao.deleteFavoritesByFolderUri(folder.uriString, targetName)
+            }
         }
     }
 
     fun deleteSelectedFolders() {
         viewModelScope.launch(Dispatchers.IO) {
-            val targetName = _settingsTarget.value.name
-            val selectedIds = _selectedFolderIds.value.toList()
-            val currentFolders = folderDao.getAllFoldersSync(targetName)
-            val folderUrisToDelete = currentFolders.filter { selectedIds.contains(it.id) }.map { it.uriString }
+            presetMutex.withLock {
+                val targetName = _settingsTarget.value.name
+                val selectedIds = _selectedFolderIds.value.toList()
+                val currentFolders = folderDao.getAllFoldersSync(targetName)
+                val folderUrisToDelete = currentFolders.filter { selectedIds.contains(it.id) }.map { it.uriString }
 
-            selectedIds.forEach { folderDao.deleteFolderById(it) }
-            folderUrisToDelete.forEach { uri -> favoriteDao.deleteFavoritesByFolderUri(uri, targetName) }
+                selectedIds.forEach { folderDao.deleteFolderById(it) }
+                folderUrisToDelete.forEach { uri -> favoriteDao.deleteFavoritesByFolderUri(uri, targetName) }
 
-            withContext(Dispatchers.Main) {
-                clearFolderIdSelection()
+                withContext(Dispatchers.Main) {
+                    clearFolderIdSelection()
+                }
             }
         }
     }
 
     fun clearAllFolders() {
         viewModelScope.launch(Dispatchers.IO) {
-            val targetName = _settingsTarget.value.name
-            currentPrefs?.edit()?.remove("active_preset_name")?.apply()
-            _activePresetName.value = null
-            gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
-            folderDao.deleteAllFolders(targetName)
-            favoriteDao.deleteAllFavorites(targetName)
-            withContext(Dispatchers.Main) {
-                clearFolderIdSelection()
+            presetMutex.withLock {
+                val targetName = _settingsTarget.value.name
+                currentPrefs?.edit()?.remove("active_preset_name")?.apply()
+                _activePresetName.value = null
+                gustian.multiwallpaper.PresetSwapWidget.updateAllWidgets(getApplication())
+                folderDao.deleteAllFolders(targetName)
+                favoriteDao.deleteAllFavorites(targetName)
+                withContext(Dispatchers.Main) {
+                    clearFolderIdSelection()
+                }
             }
         }
     }
