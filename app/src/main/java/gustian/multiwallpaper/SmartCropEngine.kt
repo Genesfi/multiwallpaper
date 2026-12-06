@@ -249,7 +249,7 @@ object SmartCropEngine {
                     }
 
                     if (detectedFacePoint != null) {
-                        saveFocalPointToDb(db, scope, uriString, detectedFacePoint)
+                        saveFocalPointToDb(db, scope, uriString, detectedFacePoint, overwriteManual = forceRefresh)
                         return@withContext detectedFacePoint
                     }
 
@@ -257,7 +257,7 @@ object SmartCropEngine {
                     yield()
                     val saliencyFocal = computeSaliencyFocalPoint(proxyBitmap, manualFallback)
                     WallpaperLog.d("MultiWallpaper", "No human face found. Applied Smart Saliency: $saliencyFocal for $uriString")
-                    saveFocalPointToDb(db, scope, uriString, saliencyFocal)
+                    saveFocalPointToDb(db, scope, uriString, saliencyFocal, overwriteManual = forceRefresh)
                     return@withContext saliencyFocal
 
                 } catch (e: Exception) {
@@ -417,7 +417,8 @@ object SmartCropEngine {
         targetName: String,
         context: Context,
         scope: CoroutineScope,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        isBackground: Boolean = false
     ): PointF? = withContext(Dispatchers.IO) {
         val prefsName = if (targetName == "LOCK") "multi_wallpaper_prefs_lock" else "multi_wallpaper_prefs"
         if (!forceRefresh) {
@@ -426,7 +427,15 @@ object SmartCropEngine {
 
         val proxy = decodeProxyBitmap(context, Uri.parse(uriString), 480) ?: return@withContext null
         try {
-            detectFocalPoint(proxy, uriString, prefsName, context, scope, forceRefresh = forceRefresh)
+            detectFocalPoint(
+                bitmap = proxy,
+                uriString = uriString,
+                prefsName = prefsName,
+                context = context,
+                scope = scope,
+                isBackground = isBackground,
+                forceRefresh = forceRefresh
+            )
         } finally {
             try {
                 if (!proxy.isRecycled) proxy.recycle()
@@ -448,7 +457,7 @@ object SmartCropEngine {
         val cy = y.coerceIn(0.05f, 0.95f)
         try {
             db.focalPointDao().upsertFocalPoint(
-                FocalPointEntity(uriString = uriString, focalX = cx, focalY = cy)
+                FocalPointEntity(uriString = uriString, focalX = cx, focalY = cy, isManual = true)
             )
         } catch (_: Exception) {}
         try { db.scannedImageDao().updateFocalPointAllTargets(uriString, cx, cy) } catch (_: Exception) {}
@@ -517,20 +526,39 @@ object SmartCropEngine {
         db: AppDatabase,
         scope: CoroutineScope,
         uriString: String,
-        focal: PointF
+        focal: PointF,
+        overwriteManual: Boolean = false
     ) {
         scope.launch(Dispatchers.IO) {
+            var effectiveX = focal.x
+            var effectiveY = focal.y
             try {
-                db.focalPointDao().upsertFocalPoint(
-                    FocalPointEntity(uriString = uriString, focalX = focal.x, focalY = focal.y)
-                )
+                val existing = db.focalPointDao().getFocalPointEntity(uriString)
+                if (!overwriteManual && existing?.isManual == true) {
+                    effectiveX = existing.focalX
+                    effectiveY = existing.focalY
+                } else {
+                    val entity = FocalPointEntity(
+                        uriString = uriString,
+                        focalX = focal.x,
+                        focalY = focal.y,
+                        isManual = false
+                    )
+                    if (overwriteManual) {
+                        db.focalPointDao().upsertFocalPoint(entity)
+                    } else {
+                        db.focalPointDao().insertIfAbsent(entity)
+                    }
+                }
             } catch (_: Exception) {}
-            try {
-                db.scannedImageDao().updateFocalPointAllTargets(uriString, focal.x, focal.y)
-            } catch (_: Exception) {}
-            try {
-                db.favoriteDao().updateFocalPointAllTargets(uriString, focal.x, focal.y)
-            } catch (_: Exception) {}
+            if (overwriteManual) {
+                try {
+                    db.scannedImageDao().updateFocalPointAllTargets(uriString, effectiveX, effectiveY)
+                } catch (_: Exception) {}
+                try {
+                    db.favoriteDao().updateFocalPointAllTargets(uriString, effectiveX, effectiveY)
+                } catch (_: Exception) {}
+            }
         }
     }
 

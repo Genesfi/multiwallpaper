@@ -256,29 +256,29 @@ interface RotationHistoryDao {
     fun getAllHistory(target: String): Flow<List<String>>
 
     @Query("""
-        SELECT uriString FROM rotation_history 
-        WHERE target = :target 
-          AND (uriString IN (SELECT uriString FROM scanned_images WHERE target = :target) 
-               OR uriString IN (SELECT uriString FROM favorites WHERE target = :target))
-        GROUP BY uriString
-        ORDER BY MAX(id) DESC 
+        SELECT rh.uriString FROM rotation_history rh
+        WHERE rh.target = :target
+          AND (EXISTS (SELECT 1 FROM scanned_images si WHERE si.target = :target AND si.uriString = rh.uriString)
+               OR EXISTS (SELECT 1 FROM favorites f WHERE f.target = :target AND f.uriString = rh.uriString))
+        GROUP BY rh.uriString
+        ORDER BY MAX(rh.id) DESC
         LIMIT :limit OFFSET :offset
     """)
     suspend fun getHistoryPaged(target: String, limit: Int, offset: Int): List<String>
 
     @Query("""
-        SELECT COUNT(DISTINCT uriString) FROM rotation_history 
-        WHERE target = :target 
-          AND (uriString IN (SELECT uriString FROM scanned_images WHERE target = :target) 
-               OR uriString IN (SELECT uriString FROM favorites WHERE target = :target))
+        SELECT COUNT(DISTINCT rh.uriString) FROM rotation_history rh
+        WHERE rh.target = :target
+          AND (EXISTS (SELECT 1 FROM scanned_images si WHERE si.target = :target AND si.uriString = rh.uriString)
+               OR EXISTS (SELECT 1 FROM favorites f WHERE f.target = :target AND f.uriString = rh.uriString))
     """)
     fun getHistoryCount(target: String): Flow<Int>
 
     @Query("""
-        SELECT COUNT(DISTINCT uriString) FROM rotation_history 
-        WHERE target = :target 
-          AND (uriString IN (SELECT uriString FROM scanned_images WHERE target = :target) 
-               OR uriString IN (SELECT uriString FROM favorites WHERE target = :target))
+        SELECT COUNT(DISTINCT rh.uriString) FROM rotation_history rh
+        WHERE rh.target = :target
+          AND (EXISTS (SELECT 1 FROM scanned_images si WHERE si.target = :target AND si.uriString = rh.uriString)
+               OR EXISTS (SELECT 1 FROM favorites f WHERE f.target = :target AND f.uriString = rh.uriString))
     """)
     suspend fun getHistoryCountSync(target: String): Int
 
@@ -287,6 +287,9 @@ interface RotationHistoryDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHistory(item: RotationHistoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHistoryAll(items: List<RotationHistoryEntity>)
 
     @Query("DELETE FROM rotation_history WHERE uriString = :uriString AND target = :target")
     suspend fun deleteHistoryByUri(uriString: String, target: String)
@@ -321,14 +324,23 @@ interface FocalPointDao {
     @Query("SELECT focalX, focalY FROM focal_points WHERE uriString = :uriString LIMIT 1")
     suspend fun getFocalPoint(uriString: String): FocalPointProjection?
 
+    @Query("SELECT * FROM focal_points WHERE uriString = :uriString LIMIT 1")
+    suspend fun getFocalPointEntity(uriString: String): FocalPointEntity?
+
     @Query("SELECT uriString, focalX, focalY FROM focal_points")
     suspend fun getAllFocalPointsSync(): List<ScannedFocalProjection>
 
     @Query("SELECT * FROM focal_points")
     suspend fun getAllEntitiesSync(): List<FocalPointEntity>
 
+    @Query("SELECT * FROM focal_points")
+    fun getAllEntitiesFlow(): Flow<List<FocalPointEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFocalPoint(focal: FocalPointEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(focal: FocalPointEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(focals: List<FocalPointEntity>)

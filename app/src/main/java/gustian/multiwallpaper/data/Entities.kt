@@ -80,7 +80,17 @@ data class BlacklistedImageEntity(
     val addedTime: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "rotation_history", indices = [Index(value = ["timestamp"]), Index(value = ["id"]), Index(value = ["target"]), Index(value = ["uriString", "target"])])
+@Entity(
+    tableName = "rotation_history",
+    indices = [
+        Index(value = ["timestamp"]),
+        Index(value = ["id"]),
+        Index(value = ["target"]),
+        Index(value = ["uriString", "target"]),
+        Index(name = "index_rotation_history_target_id", value = ["target", "id"]),
+        Index(name = "index_rotation_history_target_uriString_id", value = ["target", "uriString", "id"])
+    ]
+)
 data class RotationHistoryEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val uriString: String,
@@ -126,5 +136,6 @@ data class FocalPointEntity(
     @PrimaryKey val uriString: String,
     val focalX: Float,
     val focalY: Float,
-    val updatedTime: Long = System.currentTimeMillis()
+    val updatedTime: Long = System.currentTimeMillis(),
+    val isManual: Boolean = false
 )

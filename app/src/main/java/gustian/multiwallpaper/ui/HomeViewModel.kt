@@ -18,14 +18,20 @@ import gustian.multiwallpaper.MediaModeWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class SettingTarget { HOME, LOCK }
 
@@ -66,8 +72,49 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val blacklisted: StateFlow<List<BlacklistedImageEntity>> = blacklistedDao.getAllBlacklisted()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val focalPointsMap: StateFlow<Map<String, FocalPointEntity>> = focalPointDao.getAllEntitiesFlow()
+        .map { list -> list.associateBy { it.uriString } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    private val _aiPreScanState = MutableStateFlow(AiPreScanState())
+    val aiPreScanState: StateFlow<AiPreScanState> = _aiPreScanState.asStateFlow()
+    private var aiPreScanJob: Job? = null
+
     private val _scannedImages = MutableStateFlow<List<WallpaperImg>>(emptyList())
     val scannedImages: StateFlow<List<WallpaperImg>> = _scannedImages.asStateFlow()
+
+    val folderStatsMap: StateFlow<Map<String, FolderStats>> = combine(
+        folders,
+        scannedImages
+    ) { folderList, images ->
+        val byFolder = HashMap<String, FolderBucket>()
+        var totalPhotos = 0
+        var totalVideos = 0
+        for (img in images) {
+            if (img.isVideo) totalVideos++ else totalPhotos++
+            val bucket = byFolder.getOrPut(img.folderUriString) { FolderBucket(firstUri = img.uriString) }
+            if (img.isVideo) bucket.videos++ else bucket.photos++
+        }
+        val result = HashMap<String, FolderStats>(folderList.size + 1)
+        result["__TOTAL__"] = FolderStats(totalPhotos, totalVideos, images.firstOrNull()?.uriString)
+        for (f in folderList) {
+            val fUri = f.uriString
+            val exact = byFolder[fUri]
+            var photos = 0
+            var videos = 0
+            var previewUri = exact?.firstUri
+            for ((subUri, bucket) in byFolder) {
+                if (subUri == fUri || subUri.startsWith(fUri)) {
+                    photos += bucket.photos
+                    videos += bucket.videos
+                    if (previewUri == null) previewUri = bucket.firstUri
+                }
+            }
+            result[fUri] = FolderStats(photos, videos, previewUri)
+        }
+        result
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
@@ -120,6 +167,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _lightModeEnabled = MutableStateFlow(false)
     val lightModeEnabled = _lightModeEnabled.asStateFlow()
+
+    private val _materialYouColorsEnabled = MutableStateFlow(false)
+    val materialYouColorsEnabled = _materialYouColorsEnabled.asStateFlow()
 
     private val _wallpaperQuality = MutableStateFlow("NORMAL")
     val wallpaperQuality = _wallpaperQuality.asStateFlow()
@@ -301,7 +351,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     val historyCount = settingsTarget.flatMapLatest { target ->
         historyDao.getHistoryCount(target.name)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     
     private val _manualFocalX = MutableStateFlow(0.5f)
     val manualFocalX = _manualFocalX.asStateFlow()
@@ -345,8 +395,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val isLoadingHistory: StateFlow<Boolean> = _isLoadingHistory.asStateFlow()
 
     private var hasMoreHistory = true
+    private var historyLoadJob: Job? = null
 
     fun resetAndLoadHistory() {
+        historyLoadJob?.cancel()
+        _isLoadingHistory.value = false
         _historyList.value = emptyList()
         hasMoreHistory = true
         loadMoreHistory()
@@ -356,27 +409,38 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         if (_isLoadingHistory.value || !hasMoreHistory) return
         _isLoadingHistory.value = true
         
-        viewModelScope.launch(Dispatchers.IO) {
+        var job: Job? = null
+        job = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val targetName = _settingsTarget.value.name
                 val currentSize = _historyList.value.size
                 val more = historyDao.getHistoryPaged(targetName, 100, currentSize)
                 
                 if (more.isNotEmpty()) {
-                    val existing = _historyList.value.toSet()
-                    val newUnique = more.filter { !existing.contains(it) }
-                    _historyList.value = _historyList.value + newUnique
+                    val currentList = _historyList.value
+                    val newUnique = if (currentList.isEmpty()) {
+                        more
+                    } else {
+                        val existing = currentList.toHashSet()
+                        more.filter { !existing.contains(it) }
+                    }
+                    _historyList.value = currentList + newUnique
                     hasMoreHistory = more.size == 100
                 } else {
                     hasMoreHistory = false
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 android.util.Log.e("HomeViewModel", "Error loading more history", e)
                 hasMoreHistory = false
             } finally {
-                _isLoadingHistory.value = false
+                if (historyLoadJob === job) {
+                    _isLoadingHistory.value = false
+                }
             }
         }
+        historyLoadJob = job
     }
 
     fun hasMoreHistory(): Boolean = hasMoreHistory
@@ -408,6 +472,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _shakeSensitivity.value = prefs.getFloat("shake_sensitivity", 0.9f)
         _smartCropEnabled.value = prefs.getBoolean("smart_crop_enabled", true)
         _lightModeEnabled.value = prefs.getBoolean("light_mode_enabled", false)
+        _materialYouColorsEnabled.value = prefs.getBoolean("material_you_colors_enabled", false)
         _wallpaperQuality.value = prefs.getString("wallpaper_quality", "NORMAL") ?: "NORMAL"
         _aiAdvancedEnabled.value = prefs.getBoolean("ai_advanced_enabled", false)
         _aiZoomSlack.value = prefs.getFloat("ai_zoom_slack", 1.45f)
@@ -950,6 +1015,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _lightModeEnabled.value = enable
     }
 
+    fun setMaterialYouColorsEnabled(enable: Boolean) {
+        currentPrefs?.edit()?.putBoolean("material_you_colors_enabled", enable)?.apply()
+        _materialYouColorsEnabled.value = enable
+    }
+
     fun setWallpaperQuality(quality: String) {
         currentPrefs?.edit()?.putString("wallpaper_quality", quality)?.apply()
         _wallpaperQuality.value = quality
@@ -1337,6 +1407,94 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             SmartCropEngine.saveManualFocalPoint(uriString, cx, cy, getApplication())
             broadcastFocalPointUpdated(uriString, cx, cy)
         }
+    }
+
+    fun startAiPreScan() {
+        if (aiPreScanJob?.isActive == true) {
+            Toast.makeText(getApplication(), "AI Pre-scan is already running", Toast.LENGTH_SHORT).show()
+            return
+        }
+        aiPreScanJob = viewModelScope.launch(Dispatchers.IO) {
+            val targetName = _settingsTarget.value.name
+            val candidates = scannedImageDao.getAllImagesSync(targetName)
+                .filter { !it.isVideo }
+                .map { it.uriString }
+                .distinct()
+
+            if (candidates.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(getApplication(), "No photos found to scan", Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+
+            // Never overwrite existing AI results or manual pins (isManual = true)
+            val existingUris = focalPointDao.getAllFocalPointsSync().map { it.uriString }.toSet()
+            val pendingUris = candidates.filter { !existingUris.contains(it) }
+
+            if (pendingUris.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        getApplication(),
+                        "All ${candidates.size} photos already have AI/Pin coordinates",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                return@launch
+            }
+
+            val total = pendingUris.size
+            val counter = AtomicInteger(0)
+            _aiPreScanState.value = AiPreScanState(isRunning = true, processed = 0, total = total)
+
+            try {
+                val semaphore = Semaphore(2)
+                coroutineScope {
+                    pendingUris.map { uriStr ->
+                        async {
+                            semaphore.withPermit {
+                                yield()
+                                SmartCropEngine.detectFocalPointFromUri(
+                                    uriString = uriStr,
+                                    targetName = targetName,
+                                    context = getApplication(),
+                                    scope = viewModelScope,
+                                    forceRefresh = false,
+                                    isBackground = true
+                                )
+                                val done = counter.incrementAndGet()
+                                _aiPreScanState.value = AiPreScanState(
+                                    isRunning = true,
+                                    processed = done,
+                                    total = total
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                }
+
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        getApplication(),
+                        "AI Pre-scan finished ($total photos)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "AI Pre-scan failed", e)
+            } finally {
+                _aiPreScanState.value = AiPreScanState()
+            }
+        }
+    }
+
+    fun cancelAiPreScan() {
+        aiPreScanJob?.cancel()
+        aiPreScanJob = null
+        _aiPreScanState.value = AiPreScanState()
+        Toast.makeText(getApplication(), "AI Pre-scan stopped", Toast.LENGTH_SHORT).show()
     }
 
     private fun broadcastFocalPointUpdated(uriString: String, x: Float, y: Float) {
@@ -2179,4 +2337,22 @@ data class UpdateInfo(
     val tagName: String,
     val changelog: String,
     val downloadUrl: String
+)
+
+data class AiPreScanState(
+    val isRunning: Boolean = false,
+    val processed: Int = 0,
+    val total: Int = 0
+)
+
+data class FolderStats(
+    val photoCount: Int,
+    val videoCount: Int,
+    val previewUri: String?
+)
+
+private class FolderBucket(
+    var photos: Int = 0,
+    var videos: Int = 0,
+    val firstUri: String? = null
 )

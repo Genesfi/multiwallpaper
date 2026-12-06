@@ -240,6 +240,7 @@ fun MainLayout() {
     var gallerySearchActive by remember { mutableStateOf(false) }
     var showRotationHistoryDialog by remember { mutableStateOf(false) }
     val pendingGalleryJump by viewModel.pendingGalleryJump.collectAsState()
+    val aiPreScanState by viewModel.aiPreScanState.collectAsState()
     val context = LocalContext.current
 
     LaunchedEffect(pendingGalleryJump) {
@@ -509,18 +510,59 @@ fun MainLayout() {
         }
     ) { paddingValues ->
         Box(modifier = Modifier.fillMaxSize().padding(paddingValues)) {
-            AnimatedContent(targetState = currentTab, label = "Tab") { tab ->
-                when (tab) {
-                    NavigationTab.FOLDERS -> FolderScreen(viewModel)
-                    NavigationTab.GALLERY -> GalleryScreen(viewModel)
-                    NavigationTab.FAVORITES -> FavoritesScreen(viewModel)
-                    NavigationTab.SETTINGS -> SettingsScreen(
-                        viewModel = viewModel,
-                        selectedCategory = selectedSettingsCategory,
-                        onSelectCategory = { selectedSettingsCategory = it },
-                        searchQuery = settingsSearchQuery,
-                        onOpenRotationHistory = { showRotationHistoryDialog = true }
-                    )
+            Column(modifier = Modifier.fillMaxSize()) {
+                AnimatedVisibility(visible = aiPreScanState.isRunning) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Pre-scanning AI Crop: ${aiPreScanState.processed} / ${aiPreScanState.total}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                TextButton(
+                                    onClick = { viewModel.cancelAiPreScan() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("Stop", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            val progress = if (aiPreScanState.total > 0) {
+                                (aiPreScanState.processed.toFloat() / aiPreScanState.total.toFloat()).coerceIn(0f, 1f)
+                            } else 0f
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                            )
+                        }
+                    }
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    AnimatedContent(targetState = currentTab, label = "Tab") { tab ->
+                        when (tab) {
+                            NavigationTab.FOLDERS -> FolderScreen(viewModel)
+                            NavigationTab.GALLERY -> GalleryScreen(viewModel)
+                            NavigationTab.FAVORITES -> FavoritesScreen(viewModel)
+                            NavigationTab.SETTINGS -> SettingsScreen(
+                                viewModel = viewModel,
+                                selectedCategory = selectedSettingsCategory,
+                                onSelectCategory = { selectedSettingsCategory = it },
+                                searchQuery = settingsSearchQuery,
+                                onOpenRotationHistory = { showRotationHistoryDialog = true }
+                            )
+                        }
+                    }
                 }
             }
             if (showMultiSelectDialog) MultiFolderSelectDialog(viewModel, { showMultiSelectDialog = false })
@@ -669,7 +711,7 @@ fun FolderScreen(viewModel: HomeViewModel) {
     val folders by viewModel.folders.collectAsState(initial = emptyList())
     val isScanning by viewModel.isScanning.collectAsState()
     val selectedIds by viewModel.selectedFolderIds.collectAsState()
-    val scannedImages by viewModel.scannedImages.collectAsState()
+    val folderStatsMap by viewModel.folderStatsMap.collectAsState()
     val presets by viewModel.presets.collectAsState(initial = emptyList())
     val activePresetName by viewModel.activePresetName.collectAsState()
     val selectedPresetIds by viewModel.selectedPresetIds.collectAsState()
@@ -685,7 +727,8 @@ fun FolderScreen(viewModel: HomeViewModel) {
             folders = folders,
             isScanning = isScanning,
             selectedIds = selectedIds,
-            scannedImages = scannedImages,
+            folderStatsMap = folderStatsMap,
+            scannedImagesProvider = { viewModel.scannedImages.value },
             presets = presets,
             activePresetName = activePresetName,
             onDeleteFolder = { viewModel.deleteFolder(it) },
@@ -700,6 +743,7 @@ fun FolderScreen(viewModel: HomeViewModel) {
             onTogglePresetSelection = { viewModel.togglePresetSelection(it) },
             onDeleteSelectedPresets = { viewModel.deleteSelectedPresets() },
             onClearPresetSelection = { viewModel.clearPresetSelection() },
+            onPreScanAi = { viewModel.startAiPreScan() },
             onAddClick = null
         )
     }
@@ -805,6 +849,19 @@ fun formatMediaSummary(photoCount: Int, videoCount: Int): String {
     }
 }
 
+@Composable
+fun rememberThumbRequest(uriString: String, sizePx: Int = 280): coil.request.ImageRequest {
+    val context = LocalContext.current
+    return remember(uriString, sizePx) {
+        coil.request.ImageRequest.Builder(context)
+            .data(Uri.parse(uriString))
+            .size(sizePx)
+            .allowRgb565(true)
+            .crossfade(false)
+            .build()
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FolderScreen(
@@ -814,7 +871,8 @@ fun FolderScreen(
     onScan: () -> Unit = {},
     onAddClick: (() -> Unit)? = null,
     selectedIds: Set<Int> = emptySet(),
-    scannedImages: List<WallpaperImg> = emptyList(),
+    folderStatsMap: Map<String, gustian.multiwallpaper.ui.FolderStats> = emptyMap(),
+    scannedImagesProvider: () -> List<WallpaperImg> = { emptyList() },
     presets: List<PresetEntity> = emptyList(),
     activePresetName: String? = null,
     onClearAllFolders: () -> Unit = {},
@@ -826,7 +884,8 @@ fun FolderScreen(
     selectedPresetIds: Set<Int> = emptySet(),
     onTogglePresetSelection: (Int) -> Unit = {},
     onDeleteSelectedPresets: () -> Unit = {},
-    onClearPresetSelection: () -> Unit = {}
+    onClearPresetSelection: () -> Unit = {},
+    onPreScanAi: () -> Unit = {}
 ) {
     var showPresetDialog by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
@@ -880,6 +939,11 @@ fun FolderScreen(
                                 leadingIcon = { Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp)) }
                             )
                             DropdownMenuItem(
+                                text = { Text("Pre-scan AI Crop") },
+                                onClick = { onPreScanAi(); showMoreMenu = false },
+                                leadingIcon = { Icon(Icons.Default.CenterFocusStrong, null, modifier = Modifier.size(18.dp)) }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Clear All Folders") },
                                 onClick = { onClearAllFolders(); showMoreMenu = false },
                                 leadingIcon = { Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error) }
@@ -904,8 +968,9 @@ fun FolderScreen(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
                     shape = RoundedCornerShape(4.dp)
                 ) {
-                    val totalPhotos = remember(scannedImages) { scannedImages.count { !it.isVideo } }
-                    val totalVideos = remember(scannedImages) { scannedImages.count { it.isVideo } }
+                    val totalStats = folderStatsMap["__TOTAL__"]
+                    val totalPhotos = totalStats?.photoCount ?: 0
+                    val totalVideos = totalStats?.videoCount ?: 0
                     val totalSummary = remember(totalPhotos, totalVideos) {
                         if (totalPhotos > 0 && totalVideos > 0) {
                             "Total: $totalPhotos Images • $totalVideos Videos"
@@ -957,8 +1022,9 @@ fun FolderScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        val savePhotos = remember(scannedImages) { scannedImages.count { !it.isVideo } }
-                        val saveVideos = remember(scannedImages) { scannedImages.count { it.isVideo } }
+                        val totalStats = folderStatsMap["__TOTAL__"]
+                        val savePhotos = totalStats?.photoCount ?: 0
+                        val saveVideos = totalStats?.videoCount ?: 0
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "Includes: ${formatMediaSummary(savePhotos, saveVideos)} (${folders.size} folders)",
@@ -983,9 +1049,10 @@ fun FolderScreen(
         }
 
         if (showPresetDialog) {
+            val presetScannedSnapshot = remember { scannedImagesProvider() }
             PresetManagerDialog(
                 presets = presets,
-                scannedImages = scannedImages,
+                scannedImages = presetScannedSnapshot,
                 selectedIds = selectedPresetIds,
                 onToggleSelection = onTogglePresetSelection,
                 onDeleteSelected = onDeleteSelectedPresets,
@@ -1012,21 +1079,12 @@ fun FolderScreen(
                     }
                 }
                 if (isExp) {
-                    items(parentFolders) { f ->
+                    items(parentFolders, key = { it.id }) { f ->
                         val sel = selectedIds.contains(f.id)
-                        val folderImgs = remember(f.uriString, scannedImages) {
-                            scannedImages.filter { it.uriString.startsWith(f.uriString) }
-                        }
-                        val folderPhotos = remember(folderImgs) { folderImgs.count { !it.isVideo } }
-                        val folderVideos = remember(folderImgs) { folderImgs.count { it.isVideo } }
-                        val folderPreview = remember(f.uriString, scannedImages) {
-                            // First try exact match (images directly in this folder)
-                            scannedImages.firstOrNull { it.folderUriString == f.uriString }?.uriString
-                                ?: // Then try recursive match (images in subfolders)
-                                scannedImages.firstOrNull { img -> 
-                                    img.uriString.startsWith(f.uriString) 
-                                }?.uriString
-                        }?.let { Uri.parse(it) }
+                        val stats = folderStatsMap[f.uriString]
+                        val folderPhotos = stats?.photoCount ?: 0
+                        val folderVideos = stats?.videoCount ?: 0
+                        val folderPreview = stats?.previewUri
                         
                         Card(modifier = Modifier.padding(start = 16.dp).combinedClickable(onClick = { if (selectedIds.isNotEmpty()) onToggleFolderIdSelection(f.id) }, onLongClick = { onToggleFolderIdSelection(f.id) }), colors = CardDefaults.cardColors(containerColor = if (sel) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)) {
                             Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1034,7 +1092,7 @@ fun FolderScreen(
                                 else {
                                     Box(modifier = Modifier.size(36.dp).clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
                                         if (folderPreview != null) {
-                                            AsyncImage(model = folderPreview, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                            AsyncImage(model = rememberThumbRequest(folderPreview, 128), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                         } else {
                                             Icon(Icons.Default.Folder, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
@@ -1326,6 +1384,8 @@ fun GalleryScreen(viewModel: HomeViewModel) {
     val searchQuery by viewModel.gallerySearchQuery.collectAsState()
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
     val pendingGalleryJump by viewModel.pendingGalleryJump.collectAsState()
+    val focalPointsMap by viewModel.focalPointsMap.collectAsState()
+    val manualFocalUris = remember(focalPointsMap) { focalPointsMap.filterValues { it.isManual }.keys }
     val context = LocalContext.current
 
     var viewerOpenIndex by remember { mutableStateOf<Int?>(null) }
@@ -1516,7 +1576,7 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                     Box(modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
                                         val firstImg = imgs.firstOrNull()
                                         if (firstImg != null) {
-                                            AsyncImage(model = Uri.parse(firstImg.uriString), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                            AsyncImage(model = rememberThumbRequest(firstImg.uriString, 128), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                         } else {
                                             Icon(if (isExp) Icons.Default.FolderOpen else Icons.Default.Folder, null, modifier = Modifier.align(Alignment.Center), tint = MaterialTheme.colorScheme.primary)
                                         }
@@ -1595,7 +1655,7 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                         }, 
                                         onLongClick = { viewModel.toggleGalleryUriSelection(img.uriString) }
                                     )) {
-                                        AsyncImage(model = Uri.parse(img.uriString), contentDescription = null, modifier = Modifier.fillMaxSize().alpha(if (sel) 0.6f else 1f), contentScale = ContentScale.Crop)
+                                        AsyncImage(model = rememberThumbRequest(img.uriString, 280), contentDescription = null, modifier = Modifier.fillMaxSize().alpha(if (sel) 0.6f else 1f), contentScale = ContentScale.Crop)
                                         if (img.isVideo) {
                                             Box(
                                                 modifier = Modifier
@@ -1612,14 +1672,18 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                                             }
                                         }
                                         if (img.isFavorite) Icon(Icons.Default.Star, null, tint = Color.Yellow, modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(16.dp))
-                                        if (!img.isVideo && img.focalX != null && img.focalY != null) {
+                                        val focalEntry = focalPointsMap[img.uriString]
+                                        val hasFocal = focalEntry != null || (img.focalX != null && img.focalY != null)
+                                        if (!img.isVideo && hasFocal) {
+                                            val isManual = focalEntry?.isManual == true
                                             Surface(
-                                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                                color = if (isManual) Color(0xFFD97706).copy(alpha = 0.92f)
+                                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
                                                 shape = RoundedCornerShape(4.dp),
                                                 modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
                                             ) {
                                                 Text(
-                                                    "AI",
+                                                    text = if (isManual) "PIN" else "AI",
                                                     color = Color.White,
                                                     fontSize = 8.sp,
                                                     fontWeight = FontWeight.Bold,
@@ -1723,6 +1787,7 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                 onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
                 onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
                 onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+                manualFocalUris = manualFocalUris,
                 isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK
             )
         }
@@ -1791,6 +1856,8 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
     val favorites by viewModel.favorites.collectAsState(initial = emptyList())
     val blacklisted by viewModel.blacklisted.collectAsState(initial = emptyList())
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
+    val focalPointsMap by viewModel.focalPointsMap.collectAsState()
+    val manualFocalUris = remember(focalPointsMap) { focalPointsMap.filterValues { it.isManual }.keys }
     var selectedFavIndex by remember { mutableIntStateOf(-1) }
     var selectedBlIndex by remember { mutableIntStateOf(-1) }
     
@@ -1859,7 +1926,7 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
                     ) {
                         itemsIndexed(favorites) { index, f ->
                             Box(modifier = Modifier.aspectRatio(0.85f).clip(RoundedCornerShape(16.dp)).clickable { selectedFavIndex = index }) {
-                                AsyncImage(model = Uri.parse(f.uriString), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                AsyncImage(model = rememberThumbRequest(f.uriString, 280), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                 if (f.isVideo) {
                                     Box(
                                         modifier = Modifier
@@ -1916,7 +1983,7 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
                     ) {
                         itemsIndexed(blacklisted) { index, bl ->
                             Box(modifier = Modifier.aspectRatio(0.85f).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.errorContainer).clickable { selectedBlIndex = index }) {
-                                AsyncImage(model = Uri.parse(bl.uriString), contentDescription = null, modifier = Modifier.fillMaxSize().alpha(0.6f), contentScale = ContentScale.Crop)
+                                AsyncImage(model = rememberThumbRequest(bl.uriString, 280), contentDescription = null, modifier = Modifier.fillMaxSize().alpha(0.6f), contentScale = ContentScale.Crop)
                                 IconButton(
                                     onClick = { viewModel.restoreBlacklistedImage(bl) },
                                     modifier = Modifier.align(Alignment.Center).background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f), CircleShape).size(32.dp)
@@ -1947,6 +2014,7 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
             onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
             onOpenInGallery = { viewModel.requestOpenInGallery(it) },
+            manualFocalUris = manualFocalUris,
             isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK
         )
     }
@@ -1986,7 +2054,7 @@ private enum class SettingsCategory(
     AI_MOTION(
         "AI Smart Crop & Motion",
         Icons.Default.AutoFixHigh,
-        "ai smart crop face advanced zoom slack sensitivity manual focal fallback parallax motion strength performance quality low normal high light mode power saver ram battery"
+        "ai smart crop face advanced zoom slack sensitivity manual focal fallback parallax motion strength performance quality low normal high light mode power saver ram battery material you colors"
     ),
     VISUAL_FILTERS(
         "Visual Effects & Filters",
@@ -2034,6 +2102,7 @@ private fun SettingsScreen(
     val shakeSensitivity by viewModel.shakeSensitivity.collectAsState()
     val smartCropEnabled by viewModel.smartCropEnabled.collectAsState()
     val lightModeEnabled by viewModel.lightModeEnabled.collectAsState()
+    val materialYouColorsEnabled by viewModel.materialYouColorsEnabled.collectAsState()
     val wallpaperQuality by viewModel.wallpaperQuality.collectAsState()
     val aiAdvancedEnabled by viewModel.aiAdvancedEnabled.collectAsState()
     val aiZoomSlack by viewModel.aiZoomSlack.collectAsState()
@@ -2793,6 +2862,39 @@ private fun SettingsScreen(
                             if (showFocalEditor) {
                                 ManualFocalEditorDialog(viewModel) { showFocalEditor = false }
                             }
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                            val aiPreScanState by viewModel.aiPreScanState.collectAsState()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (aiPreScanState.isRunning) viewModel.cancelAiPreScan()
+                                        else viewModel.startAiPreScan()
+                                    }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Pre-scan AI Crop", fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyLarge)
+                                    Text(
+                                        if (aiPreScanState.isRunning) {
+                                            "Scanning ${aiPreScanState.processed} / ${aiPreScanState.total} • Tap to stop"
+                                        } else {
+                                            "Detect AI crop for unscanned photos (keeps manual pins)"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (aiPreScanState.isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (aiPreScanState.isRunning) {
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Default.CenterFocusStrong, null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
                         }
                     }
                 }
@@ -2834,6 +2936,13 @@ private fun SettingsScreen(
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                         SettingRow(title = "Power Saver (Light Mode)", subtitle = "Saves battery & RAM", checked = lightModeEnabled, onCheckedChange = { viewModel.setLightModeEnabled(it) })
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        SettingRow(
+                            title = "Material You Wallpaper Colors",
+                            subtitle = "Sync system theme from wallpaper (off by default to prevent UI reloads)",
+                            checked = materialYouColorsEnabled,
+                            onCheckedChange = { viewModel.setMaterialYouColorsEnabled(it) }
+                        )
                     }
                 }
                 Spacer(modifier = Modifier.height(24.dp))
@@ -3651,11 +3760,25 @@ fun RotationHistoryDialog(
     val historyList by viewModel.historyList.collectAsState()
     val isLoadingHistory by viewModel.isLoadingHistory.collectAsState()
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
-    val favorites by viewModel.favorites.collectAsState(initial = emptyList())
-    val scannedImages by viewModel.scannedImages.collectAsState()
+    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
 
     LaunchedEffect(settingsTarget) {
         viewModel.resetAndLoadHistory()
+        if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
+            gridState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(gridState, historyList.size, isLoadingHistory) {
+        snapshotFlow {
+            val layoutInfo = gridState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible to layoutInfo.totalItemsCount
+        }.collect { (lastVisible, total) ->
+            if (total > 0 && lastVisible >= total - 12 && !isLoadingHistory && viewModel.hasMoreHistory()) {
+                viewModel.loadMoreHistory()
+            }
+        }
     }
 
     val selectedUris = remember { mutableStateListOf<String>() }
@@ -3667,23 +3790,74 @@ fun RotationHistoryDialog(
             else onDismiss()
         },
         title = {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("History ($historyCount)")
-                    Text(
-                        if (selectedUris.isEmpty()) "Click to preview • Long press to mark"
-                        else "${selectedUris.size} selected",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (selectedUris.isNotEmpty()) {
-                    IconButton(onClick = {
-                        viewModel.removeMultipleFromHistory(selectedUris.toList())
-                        selectedUris.clear()
-                        viewModel.resetAndLoadHistory()
-                    }) {
-                        Icon(Icons.Default.Delete, "Release Selected", tint = MaterialTheme.colorScheme.error)
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("History ($historyCount)")
+                        Text(
+                            if (selectedUris.isEmpty()) "Click to preview • Long press to mark"
+                            else "${selectedUris.size} selected",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (selectedUris.isNotEmpty()) {
+                        IconButton(onClick = {
+                            viewModel.removeMultipleFromHistory(selectedUris.toList())
+                            selectedUris.clear()
+                            viewModel.resetAndLoadHistory()
+                        }) {
+                            Icon(Icons.Default.Delete, "Release Selected", tint = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                listOf(
+                                    gustian.multiwallpaper.ui.SettingTarget.HOME to Pair("HOME", Icons.Default.Home),
+                                    gustian.multiwallpaper.ui.SettingTarget.LOCK to Pair("LOCK", Icons.Default.Lock)
+                                ).forEach { (target, meta) ->
+                                    val selected = settingsTarget == target
+                                    Surface(
+                                        onClick = {
+                                            if (!selected) {
+                                                selectedUris.clear()
+                                                previewIndex = null
+                                                viewModel.setSettingsTarget(target)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                meta.second,
+                                                contentDescription = null,
+                                                tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                meta.first,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3693,20 +3867,19 @@ fun RotationHistoryDialog(
                 Text("No images in history yet.")
             } else {
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.heightIn(max = 450.dp),
                     contentPadding = PaddingValues(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(historyList) { index, uri ->
-                        if (index >= historyList.size - 10) {
-                            SideEffect {
-                                viewModel.loadMoreHistory()
-                            }
-                        }
-
-                        val isSelected = selectedUris.contains(uri)
+                    itemsIndexed(
+                        items = historyList,
+                        key = { _, uri -> uri },
+                        contentType = { _, _ -> "history_item" }
+                    ) { index, uri ->
+                        val isSelected = selectedUris.isNotEmpty() && selectedUris.contains(uri)
                         Box(
                             modifier = Modifier
                                 .aspectRatio(0.7f)
@@ -3726,7 +3899,7 @@ fun RotationHistoryDialog(
                                 )
                         ) {
                             AsyncImage(
-                                model = Uri.parse(uri),
+                                model = rememberThumbRequest(uri, 280),
                                 contentDescription = null,
                                 modifier = Modifier.fillMaxSize().alpha(if (isSelected) 0.6f else 1f),
                                 contentScale = ContentScale.Crop
@@ -3793,6 +3966,10 @@ fun RotationHistoryDialog(
     )
 
     if (previewIndex != null) {
+        val favorites by viewModel.favorites.collectAsState(initial = emptyList())
+        val scannedImages by viewModel.scannedImages.collectAsState()
+        val focalPointsMap by viewModel.focalPointsMap.collectAsState()
+        val manualFocalUris = remember(focalPointsMap) { focalPointsMap.filterValues { it.isManual }.keys }
         val scannedMap = remember(scannedImages) { scannedImages.associateBy { it.uriString } }
         val favMap = remember(favorites) { favorites.associateBy { it.uriString } }
         val historyImgs = remember(historyList, scannedMap, favMap) {
@@ -3828,6 +4005,7 @@ fun RotationHistoryDialog(
                 onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
                 onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
                 onOpenInGallery = { viewModel.requestOpenInGallery(it) },
+                manualFocalUris = manualFocalUris,
                 isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK,
                 onRelease = { img ->
                     viewModel.removeFromHistory(img.uriString)
@@ -4033,6 +4211,7 @@ fun ImageDetailDialog(
     onRelease: ((WallpaperImg) -> Unit)? = null,
     onLoadMore: (() -> Unit)? = null,
     onOpenInGallery: ((WallpaperImg) -> Unit)? = null,
+    manualFocalUris: Set<String> = emptySet(),
     isLockTarget: Boolean = false
 ) {
     val context = LocalContext.current
@@ -4151,6 +4330,7 @@ fun ImageDetailDialog(
     val aiSensX = remember(aiPrefs, aiAdvanced, isLockTarget) { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_x", 0.9f) else 0.9f }
     val aiSensY = remember(aiPrefs, aiAdvanced, isLockTarget) { if (aiAdvanced) aiPrefs.getFloat("ai_sensitivity_y", 0.4f) else 0.4f }
     val detectedFocalCache = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
+    val manualPinOverrides = remember { mutableStateMapOf<String, Boolean>() }
 
     // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
     val activeImgForAi = visibleImages.getOrNull(currentIndex)
@@ -4544,6 +4724,7 @@ fun ImageDetailDialog(
                                                 val fx = ((pos.x - drawnLeft) / drawnW).coerceIn(0.05f, 0.95f)
                                                 val fy = ((pos.y - drawnTop) / drawnH).coerceIn(0.05f, 0.95f)
                                                 detectedFocalCache[img.uriString] = fx to fy
+                                                manualPinOverrides[img.uriString] = true
                                                 onUpdateManualFocal?.invoke(img, fx, fy)
                                             }
                                         }
@@ -4565,6 +4746,7 @@ fun ImageDetailDialog(
                                                 onDragEnd = {
                                                     val finalPt = detectedFocalCache[img.uriString]
                                                     if (finalPt != null) {
+                                                        manualPinOverrides[img.uriString] = true
                                                         onUpdateManualFocal?.invoke(img, finalPt.first, finalPt.second)
                                                     }
                                                 }
@@ -4718,8 +4900,11 @@ fun ImageDetailDialog(
                                 fontWeight = FontWeight.SemiBold
                             )
                             val activeFocalReady = detectedFocalCache.containsKey(img.uriString) || (img.focalX != null && img.focalY != null)
+                            val isManualPin = manualPinOverrides[img.uriString] ?: manualFocalUris.contains(img.uriString)
                             val statusTag = when {
-                                isSmartPreview && !img.isVideo -> if (activeFocalReady) "AI Fit" else "AI..."
+                                isSmartPreview && !img.isVideo -> if (activeFocalReady) {
+                                    if (isManualPin) "Manual Pin" else "AI Fit"
+                                } else "AI..."
                                 img.isVideo -> "Video"
                                 isWebtoonMode -> "Scroll"
                                 else -> null
@@ -4727,7 +4912,11 @@ fun ImageDetailDialog(
                             if (statusTag != null) {
                                 Text(
                                     text = "• $statusTag",
-                                    color = if (img.isVideo) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.primary,
+                                    color = when {
+                                        img.isVideo -> Color.White.copy(alpha = 0.8f)
+                                        isManualPin && activeFocalReady && isSmartPreview -> Color(0xFFF59E0B)
+                                        else -> MaterialTheme.colorScheme.primary
+                                    },
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
                                 )
@@ -4916,6 +5105,7 @@ fun ImageDetailDialog(
                                                         val refreshed = onDetectSmartCrop?.invoke(img, true)
                                                         if (refreshed != null) {
                                                             detectedFocalCache[img.uriString] = refreshed
+                                                            manualPinOverrides[img.uriString] = false
                                                         }
                                                     } finally {
                                                         isRedetectingAi = false
