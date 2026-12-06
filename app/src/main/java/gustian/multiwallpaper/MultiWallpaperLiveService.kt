@@ -1804,7 +1804,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     !isPagePopulatedLocked(idx)
                                 }
                             }
-                            if (hasNeighborGap) {
+                            if (hasNeighborGap && mainLoadJob?.isActive != true) {
                                 engineScope.launch { repairGaps(manualPageIndex, checkOnlyNeighbors = true) }
                             }
                             if (smartCropEnabled) {
@@ -1929,10 +1929,18 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                     WallpaperLog.d("MW_DEBUG", "[$prefsName] Wake Check: Now [$nowTimeStr] | Last Sched [$schedTimeStr] | Interval [${intervalSeconds}s] | Elapsed: $isIntervalElapsed | SlotMissed: $isClockSlotMissed")
 
                     if (isIntervalElapsed || isClockSlotMissed || isNewDay || lastRotationTime <= 0) {
-                        WallpaperLog.i("MW_DEBUG", "[$prefsName] Clock Sync Catch-up: Missed schedule detected. Rotating now.")
-                        didRotateOnWake = true
-                        hadIdleRotation = false
-                        rotateWallpapers()
+                        if (currentSize == 0) {
+                            // Fresh boot/empty cache: avoid launching rotateWallpapers() + refreshOtherPages()
+                            // on top of the initial loadWallpapersForPages(); stamp clock and let initial load run once.
+                            lastRotationTime = nowMs
+                            getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().putLong("last_rotation_time", nowMs).apply()
+                            WallpaperLog.i("MW_DEBUG", "[$prefsName] Clock Sync Catch-up deferred to initial load (Size=0).")
+                        } else {
+                            WallpaperLog.i("MW_DEBUG", "[$prefsName] Clock Sync Catch-up: Missed schedule detected. Rotating now.")
+                            didRotateOnWake = true
+                            hadIdleRotation = false
+                            rotateWallpapers()
+                        }
                     }
                 }
 
@@ -2314,10 +2322,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
             val result = ArrayList<String>(count)
             val seen = HashSet<String>(count * 2)
-            // Sample across shuffled folders using composite (target, folderUriString) index instead of sorting 70k+ rows via ROW_NUMBER()
+            // Sample across shuffled folders using composite (target, folderUriString) index instead of full-table ORDER BY RANDOM()
             if (folders.size >= count) {
-                val perFolderCap = minOf(folders.size, count, 10)
-                for (i in 0 until perFolderCap) {
+                val maxAttempts = minOf(folders.size, count + 10)
+                for (i in 0 until maxAttempts) {
                     if (result.size >= count) break
                     val folder = folders[i]
                     val picks = if (useFavorites) {
@@ -2326,18 +2334,6 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         db.scannedImageDao().getRandomUrisFromFolderExcludingHistory(targetName, folder, 1, mediaMode)
                     }
                     for (uri in picks) {
-                        if (seen.add(uri)) result.add(uri)
-                    }
-                }
-                if (result.size < count) {
-                    val remaining = (count - result.size + 8).coerceAtLeast(12)
-                    val bulkPicks = if (useFavorites) {
-                        db.favoriteDao().getRandomFavoriteUrisExcludingHistory(targetName, remaining, mediaMode)
-                    } else {
-                        db.scannedImageDao().getRandomUrisExcludingHistory(targetName, remaining, mediaMode)
-                    }
-                    for (uri in bulkPicks) {
-                        if (result.size >= count) break
                         if (seen.add(uri)) result.add(uri)
                     }
                 }
@@ -2810,40 +2806,28 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                 synchronized(bitmapLock) { if (pageBitmaps[p] == null) pageUris[p] = "Loading..." }
 
                                 val distFromActive = pageCircularDistance(p, manualPageIndex)
-                                val decodeHq = !windowedMode || distFromActive <= SLIDING_WINDOW_HQ_RADIUS
+                                val hqRadius = if (isBootPhase) 1 else SLIDING_WINDOW_HQ_RADIUS
+                                val decodeHq = !windowedMode || distFromActive <= hqRadius
 
                                 if (!decodeHq) {
-                                    // DISTANT PAGE IN WINDOWED MODE: Keep lightweight 240px RGB_565 thumbnail + URI (promote to HQ on swipe)
-                                    val thumb = decodeSampledBitmapFromUri(Uri.parse(nextUri!!), 240, 240, isBackground = true, isThumbnail = true)
-                                    if (thumb != null) {
-                                        var shouldRedraw = false
-                                        withContext(Dispatchers.Main) {
-                                            synchronized(bitmapLock) {
-                                                if (!protectedIndices.contains(p) && !(p == manualPageIndex && pageBitmaps[p] != null)) {
-                                                    val oldHq = pageBitmaps.remove(p)
-                                                    if (oldHq != null && !pageBitmaps.values.any { it == oldHq } && !oldHq.isRecycled) {
-                                                        oldHq.recycle()
-                                                    }
-                                                    pageThumbnails.remove(p)?.recycle()
-                                                    pageThumbnails[p] = thumb
-                                                    pageUris[p] = nextUri!!
-                                                    pageScrollOffsets[p] = null
-                                                    pageFocalPoints[p] = null
-                                                    protectedIndices.add(p)
-                                                    if (p == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating) {
-                                                        needsNodeUpdate = true
-                                                        shouldRedraw = true
-                                                    }
-                                                } else {
-                                                    thumb.recycle()
+                                    // DISTANT PAGE IN WINDOWED MODE: Assign URI in memory with zero disk I/O;
+                                    // ensureSlidingWindow() decodes on demand ahead of user swipe.
+                                    withContext(Dispatchers.Main) {
+                                        synchronized(bitmapLock) {
+                                            if (!protectedIndices.contains(p) && !(p == manualPageIndex && pageBitmaps[p] != null)) {
+                                                val oldHq = pageBitmaps.remove(p)
+                                                if (oldHq != null && !pageBitmaps.values.any { it == oldHq } && !oldHq.isRecycled) {
+                                                    oldHq.recycle()
                                                 }
+                                                pageThumbnails.remove(p)?.recycle()
+                                                pageUris[p] = nextUri!!
+                                                pageScrollOffsets[p] = null
+                                                pageFocalPoints[p] = null
+                                                protectedIndices.add(p)
                                             }
-                                            if (shouldRedraw) requestDraw()
                                         }
-                                        addToHistory(nextUri!!)
-                                    } else {
-                                        addToHistory(nextUri!!)
                                     }
+                                    addToHistory(nextUri!!, deferDbWrite = true)
                                     return@async
                                 }
 
@@ -2945,9 +2929,8 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             val b = pageBitmaps[p]
             if (b != null && !b.isRecycled) return true
             if (isWindowedPagingActive()) {
-                val thumb = pageThumbnails[p]
                 val uri = pageUris[p]
-                return thumb != null && !thumb.isRecycled && !uri.isNullOrBlank() && uri != "Loading..."
+                return !uri.isNullOrBlank() && uri != "Loading..."
             }
             return false
         }
@@ -2975,63 +2958,91 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             for (k in candidates) {
                 if (pageBitmaps.size <= SLIDING_WINDOW_MAX_HQ) break
                 val old = pageBitmaps.remove(k)
-                if (old != null) {
-                    if (pageThumbnails[k]?.isRecycled != false) {
-                        makeCompactFallbackThumbnail(old)?.let { pageThumbnails[k] = it }
-                    }
-                    if (!pageBitmaps.values.any { it == old } && !old.isRecycled) {
-                        old.recycle()
-                    }
+                if (old != null && !pageBitmaps.values.any { it == old } && !old.isRecycled) {
+                    old.recycle()
                 }
             }
         }
 
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        private val windowDecodeDispatcher = Dispatchers.IO.limitedParallelism(1)
+        @Volatile private var lastWindowTouchTime = 0L
+
         private fun ensureSlidingWindow(centerIdx: Int) {
             if (!isWindowedPagingActive() || detectedPages <= 1) return
+            lastWindowTouchTime = System.currentTimeMillis()
 
             synchronized(bitmapLock) {
                 evictDistantHqPagesLocked(centerIdx)
             }
 
-            val dir = if (lastSwipeDirection < 0) -1 else 1
-            val offsets = listOf(0, dir, -dir, 2 * dir, -2 * dir)
-            val windowOrder = offsets
-                .map { d -> ((centerIdx + d) % detectedPages + detectedPages) % detectedPages }
-                .distinct()
+            // Never cancel an in-flight native BitmapFactory decode (cancelling spawns overlapping C++ decodes
+            // of the same file and throws away completed bitmaps). One serialized worker tracks live manualPageIndex.
+            if (windowUpgradeJob?.isActive == true) return
 
-            val needsUpgrade = synchronized(bitmapLock) {
-                windowOrder.any { p ->
-                    val b = pageBitmaps[p]
-                    b == null || b.isRecycled
-                }
-            }
-            if (!needsUpgrade) return
+            windowUpgradeJob = engineScope.launch(windowDecodeDispatcher) {
+                while (isActive && (visible || isPreview)) {
+                    val liveCenter = manualPageIndex
+                    val dir = if (lastSwipeDirection < 0) -1 else 1
+                    val offsets = listOf(0, dir, -dir, 2 * dir, -2 * dir)
+                    val windowOrder = offsets
+                        .map { d -> ((liveCenter + d) % detectedPages + detectedPages) % detectedPages }
+                        .distinct()
 
-            windowUpgradeJob?.cancel()
-            windowUpgradeJob = engineScope.launch(Dispatchers.IO) {
-                for (p in windowOrder) {
-                    if (!isActive || (!visible && !isPreview)) break
-                    while ((isSwiping || isSwipeAnimating) && isActive) {
-                        delay(50L)
+                    val nextPage = synchronized(bitmapLock) {
+                        windowOrder.firstOrNull { p ->
+                            val b = pageBitmaps[p]
+                            b == null || b.isRecycled
+                        }
+                    } ?: break
+
+                    // For off-screen neighbors, wait for active swipe/animation + short settle so rapid swipes stay 60fps
+                    if (nextPage != manualPageIndex) {
+                        while (isActive && (visible || isPreview)) {
+                            val sinceTouch = System.currentTimeMillis() - lastWindowTouchTime
+                            if (!isSwiping && !isSwipeAnimating && sinceTouch >= 100L) break
+                            delay(35L)
+                        }
+                        if (!isActive || (!visible && !isPreview)) break
+                        // Re-check if user moved to a different page while we waited
+                        if (pageCircularDistance(nextPage, manualPageIndex) > SLIDING_WINDOW_HQ_RADIUS) continue
                     }
-                    val alreadyHq = synchronized(bitmapLock) {
-                        val b = pageBitmaps[p]
-                        b != null && !b.isRecycled
-                    }
-                    if (alreadyHq) continue
 
-                    val existingUri = synchronized(bitmapLock) { pageUris[p] }
+                    val existingUri = synchronized(bitmapLock) { pageUris[nextPage] }
                     val targetUri = if (!existingUri.isNullOrBlank() && existingUri != "Loading...") {
                         existingUri
                     } else {
                         getNextWallpaperUriBatch(1).firstOrNull()
-                    } ?: continue
+                    } ?: break
+
+                    // If user flicked rapidly onto an undecoded active page, show a fast 160px thumbnail first
+                    if (nextPage == manualPageIndex) {
+                        val hasThumb = synchronized(bitmapLock) { pageThumbnails[nextPage]?.isRecycled == false }
+                        if (!hasThumb) {
+                            val quickThumb = decodeSampledBitmapFromUri(Uri.parse(targetUri), 160, 160, isBackground = false, isThumbnail = true)
+                            if (quickThumb != null) {
+                                withContext(Dispatchers.Main + NonCancellable) {
+                                    synchronized(bitmapLock) {
+                                        if (pageBitmaps[nextPage]?.isRecycled != false) {
+                                            pageThumbnails.remove(nextPage)?.recycle()
+                                            pageThumbnails[nextPage] = quickThumb
+                                            pageUris[nextPage] = targetUri
+                                            needsNodeUpdate = true
+                                        } else {
+                                            quickThumb.recycle()
+                                        }
+                                    }
+                                    requestDraw()
+                                }
+                            }
+                        }
+                    }
 
                     val b = decodeSampledBitmapFromUri(
                         Uri.parse(targetUri),
                         surfaceWidth,
                         surfaceHeight,
-                        isBackground = (p != manualPageIndex)
+                        isBackground = (nextPage != manualPageIndex)
                     )
                     if (b != null) {
                         val focal = if (smartCropEnabled) {
@@ -3039,20 +3050,20 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         } else null
                         var placed = false
                         var shouldRedraw = false
-                        withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main + NonCancellable) {
                             synchronized(bitmapLock) {
-                                val existing = pageBitmaps[p]
+                                val existing = pageBitmaps[nextPage]
                                 if (existing != null && !existing.isRecycled) {
                                     b.recycle()
                                 } else {
-                                    pageBitmaps[p] = b
-                                    pageUris[p] = targetUri
-                                    pageFocalPoints[p] = focal
-                                    pageScrollOffsets[p] = null
-                                    pageThumbnails.remove(p)?.recycle()
+                                    pageBitmaps[nextPage] = b
+                                    pageUris[nextPage] = targetUri
+                                    pageFocalPoints[nextPage] = focal
+                                    pageScrollOffsets[nextPage] = null
+                                    pageThumbnails.remove(nextPage)?.recycle()
                                     evictDistantHqPagesLocked(manualPageIndex)
                                     placed = true
-                                    val d = pageCircularDistance(p, manualPageIndex)
+                                    val d = pageCircularDistance(nextPage, manualPageIndex)
                                     if (d <= 1 || isTransitioning || isSwiping || isSwipeAnimating) {
                                         needsNodeUpdate = true
                                         shouldRedraw = true
@@ -3062,9 +3073,10 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             if (shouldRedraw) requestDraw()
                         }
                         if (placed && focal == null && smartCropEnabled) {
-                            scheduleAsyncFocalDetection(p, b, targetUri, delayMs = 0L)
+                            scheduleAsyncFocalDetection(nextPage, b, targetUri, delayMs = 0L)
                         }
                     }
+                    delay(30L)
                 }
             }
         }
@@ -3529,7 +3541,11 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                         return@launch
                     }
 
-                    val batchSize = (maxOf(detectedPages, manualPageCount) * 3).coerceIn(12, 50).coerceAtMost(total)
+                    val batchSize = if (isBootPhase) {
+                        (maxOf(detectedPages, manualPageCount) + 4).coerceIn(12, 30).coerceAtMost(total)
+                    } else {
+                        (maxOf(detectedPages, manualPageCount) * 3).coerceIn(12, 50).coerceAtMost(total)
+                    }
                     val uriCandidates = getNextWallpaperUriBatch(batchSize, effectiveTarget, total).toMutableList()
                     if (uriCandidates.isEmpty()) {
                         Log.w("MW_DEBUG", "[$prefsName] No unique candidates found after history check. Stopping load.")
@@ -3664,7 +3680,7 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
                     // Give launcher & first manual swipe breathing room right after initial wallpaper appears on reboot
                     if (isBootPhase && !isPreview) {
-                        delay(600L)
+                        delay(250L)
                     }
 
                     // --- UNIFIED PANORAMIC LOADING (Atomic & Faster) ---
@@ -3773,6 +3789,38 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
 
                         val priorityOrder = (0 until targetPageCount).filter { !filledIndicesNonPano.contains(it) }.sortedBy { p -> pageCircularDistance(p, manualPageIndex, targetPageCount) }
 
+                        // Pre-assign URIs for ALL pages upfront (<1ms, zero disk I/O) so rapid swipes during boot
+                        // never see "Img: Empty" and never trigger competing repairGaps() DB queries.
+                        val assignedPageUris = mutableMapOf<Int, String>()
+                        synchronized(uriCandidates) {
+                            for (p in priorityOrder) {
+                                if (uriCandidates.isEmpty()) break
+                                val prevIdx = (p - 1 + targetPageCount) % targetPageCount
+                                val prevPageUri = assignedPageUris[prevIdx] ?: pageUris[prevIdx]
+                                val prevPageFolder = prevPageUri?.let { Uri.parse(it).path?.substringBeforeLast('/') }
+                                val candIdx = if (smartAdjacencyEnabled && prevPageFolder != null) {
+                                    uriCandidates.indexOfFirst { Uri.parse(it).path?.substringBeforeLast('/') != prevPageFolder }
+                                } else -1
+                                val chosen = if (candIdx != -1) uriCandidates.removeAt(candIdx) else uriCandidates.removeAt(0)
+                                assignedPageUris[p] = chosen
+                            }
+                        }
+                        if (assignedPageUris.isNotEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                synchronized(bitmapLock) {
+                                    for ((p, u) in assignedPageUris) {
+                                        if (!filledIndicesNonPano.contains(p)) {
+                                            pageUris[p] = u
+                                            pageScrollOffsets[p] = null
+                                        }
+                                    }
+                                }
+                            }
+                            for ((_, u) in assignedPageUris) {
+                                addToHistory(u, deferDbWrite = true)
+                            }
+                        }
+
                         val chunkSize = if (isBootPhase) 1 else if (windowedMode || visible || isPreview) 2 else 1
                         priorityOrder.chunked(chunkSize).forEach { chunk ->
                             if (!isActive || (!visible && !isPreview)) return@launch
@@ -3785,59 +3833,33 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             chunk.map { p ->
                                 async(Dispatchers.IO) {
                                     if (!isActive || (!visible && !isPreview)) return@async
-                                    var selectedUri: String? = null
-                                    synchronized(uriCandidates) {
-                                        if (uriCandidates.isNotEmpty()) {
-                                            val prevIdx = (p - 1 + targetPageCount) % targetPageCount
-                                            val prevPageUri = pageUris[prevIdx]
-                                            val prevPageFolder = prevPageUri?.let { Uri.parse(it).path?.substringBeforeLast('/') }
-                                            val candIdx = if (smartAdjacencyEnabled && prevPageFolder != null) uriCandidates.indexOfFirst { Uri.parse(it).path?.substringBeforeLast('/') != prevPageFolder } else -1
-                                            selectedUri = if (candIdx != -1) uriCandidates.removeAt(candIdx) else uriCandidates.removeAt(0)
-                                        }
-                                    }
-                                    val uri = selectedUri ?: return@async
+                                    val uri = assignedPageUris[p] ?: return@async
 
                                     val distFromActive = pageCircularDistance(p, manualPageIndex, targetPageCount)
-                                    val decodeHq = !windowedMode || distFromActive <= SLIDING_WINDOW_HQ_RADIUS
+                                    val hqRadius = if (isBootPhase) 1 else SLIDING_WINDOW_HQ_RADIUS
+                                    val decodeHq = !windowedMode || distFromActive <= hqRadius
 
                                     if (!decodeHq) {
-                                        // DISTANT PAGE IN WINDOWED MODE: Decode only lightweight 160px RGB_565 thumbnail
-                                        // and keep its URI assigned so swipes smoothly preview & upgrade to HQ on demand.
-                                        val thumb = decodeSampledBitmapFromUri(Uri.parse(uri), 160, 160, isBackground = true, isThumbnail = true)
-                                        if (thumb != null) {
-                                            var shouldRedraw = false
-                                            withContext(Dispatchers.Main) {
-                                                synchronized(bitmapLock) {
-                                                    if (!filledIndicesNonPano.contains(p)) {
-                                                        val oldHq = pageBitmaps.remove(p)
-                                                        if (oldHq != null && !pageBitmaps.values.any { it == oldHq } && !oldHq.isRecycled) {
-                                                            oldHq.recycle()
-                                                        }
-                                                        pageThumbnails.remove(p)?.recycle()
-                                                        pageThumbnails[p] = thumb
-                                                        pageUris[p] = uri
-                                                        pageFocalPoints[p] = null
-                                                        pageScrollOffsets[p] = null
-                                                        filledIndicesNonPano.add(p)
-                                                        if (p == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating) {
-                                                            needsNodeUpdate = true
-                                                            shouldRedraw = true
-                                                        }
-                                                    } else {
-                                                        thumb.recycle()
+                                        withContext(Dispatchers.Main) {
+                                            synchronized(bitmapLock) {
+                                                if (!filledIndicesNonPano.contains(p)) {
+                                                    val oldHq = pageBitmaps.remove(p)
+                                                    if (oldHq != null && !pageBitmaps.values.any { it == oldHq } && !oldHq.isRecycled) {
+                                                        oldHq.recycle()
                                                     }
+                                                    pageThumbnails.remove(p)?.recycle()
+                                                    pageUris[p] = uri
+                                                    pageFocalPoints[p] = null
+                                                    pageScrollOffsets[p] = null
+                                                    filledIndicesNonPano.add(p)
                                                 }
-                                                if (shouldRedraw) requestDraw()
                                             }
-                                            addToHistory(uri, deferDbWrite = true)
-                                        } else {
-                                            addToHistory(uri, deferDbWrite = true)
                                         }
                                         return@async
                                     }
 
-                                    // 1. QUICK THUMBNAIL (Stage A) - Only decode for immediate neighbors to avoid double I/O at boot
-                                    if (distFromActive <= 1) {
+                                    // 1. QUICK THUMBNAIL (Stage A) - Skip during boot so each +/-1 file is opened & decoded ONCE
+                                    if (distFromActive <= 1 && !isBootPhase) {
                                         val thumb = decodeSampledBitmapFromUri(Uri.parse(uri), 160, 160, isBackground = true, isThumbnail = true)
                                         if (thumb != null) {
                                             withContext(Dispatchers.Main) {
@@ -3893,10 +3915,13 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                                     }
                                 }
                             }.awaitAll()
+                            val hqRadiusNow = if (isBootPhase) 1 else SLIDING_WINDOW_HQ_RADIUS
                             val chunkHasHq = !windowedMode || chunk.any { cp ->
-                                pageCircularDistance(cp, manualPageIndex, targetPageCount) <= SLIDING_WINDOW_HQ_RADIUS
+                                pageCircularDistance(cp, manualPageIndex, targetPageCount) <= hqRadiusNow
                             }
-                            delay(if (isBootPhase) (if (chunkHasHq) 220L else 90L) else if (!chunkHasHq) 40L else 100L)
+                            if (chunkHasHq) {
+                                delay(if (isBootPhase) 80L else 60L)
+                            }
                         }
                         flushHistoryBatch()
                     }
@@ -4049,31 +4074,21 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
                             if (i == manualPageIndex) { isLoading = true; withContext(Dispatchers.Main) { requestDraw() } }
 
                             val distFromActive = pageCircularDistance(i, manualPageIndex)
-                            val decodeHq = !isWindowedPagingActive() || distFromActive <= SLIDING_WINDOW_HQ_RADIUS
+                            val hqRadius = if (isBootPhase) 1 else SLIDING_WINDOW_HQ_RADIUS
+                            val decodeHq = !isWindowedPagingActive() || distFromActive <= hqRadius
 
                             if (!decodeHq) {
-                                val thumb = withContext(Dispatchers.IO) { decodeSampledBitmapFromUri(Uri.parse(fallbackUri), 240, 240, isBackground = true, isThumbnail = true) }
-                                if (thumb != null) {
-                                    withContext(Dispatchers.Main) {
-                                        synchronized(bitmapLock) {
-                                            if (pageBitmaps[i]?.isRecycled != false) {
-                                                pageThumbnails.remove(i)?.recycle()
-                                                pageThumbnails[i] = thumb
-                                                pageUris[i] = fallbackUri
-                                                pageFocalPoints[i] = null
-                                                pageScrollOffsets[i] = null
-                                            } else {
-                                                thumb.recycle()
-                                            }
-                                        }
-                                        if (i == manualPageIndex || isTransitioning || isSwiping || isSwipeAnimating) {
-                                            requestDraw()
+                                withContext(Dispatchers.Main) {
+                                    synchronized(bitmapLock) {
+                                        if (pageBitmaps[i]?.isRecycled != false) {
+                                            pageThumbnails.remove(i)?.recycle()
+                                            pageUris[i] = fallbackUri
+                                            pageFocalPoints[i] = null
+                                            pageScrollOffsets[i] = null
                                         }
                                     }
-                                    addToHistory(fallbackUri)
-                                } else {
-                                    addToHistory(fallbackUri)
                                 }
+                                addToHistory(fallbackUri)
                                 continue
                             }
 
@@ -4539,12 +4554,19 @@ abstract class BaseMultiWallpaperService : WallpaperService() {
             val idx = pos.roundToInt().coerceIn(0, maxPageIdx)
 
             if (pageBitmaps[idx] == null && pageThumbnails[idx] == null && !isTransitioning) {
-                // PANIC REPAIR: If the current visible page is empty, trigger immediate repair
-                val now = System.currentTimeMillis()
-                if (!isLoading && mainLoadJob?.isActive != true && repairGapsJob?.isActive != true && (now - lastPanicRepairTime > 2000)) {
-                    lastPanicRepairTime = now
-                    Log.w("MW_DEBUG", "[$prefsName] Panic Repair: Visible page $idx is empty! (isLoading=$isLoading). Triggering repair.")
-                    engineScope.launch { repairGaps(idx, checkOnlyNeighbors = true) }
+                val assignedUri = pageUris[idx]
+                if (isWindowedPagingActive() && !assignedUri.isNullOrBlank() && assignedUri != "Loading...") {
+                    if (windowUpgradeJob?.isActive != true) {
+                        ensureSlidingWindow(idx)
+                    }
+                } else {
+                    // PANIC REPAIR: If the current visible page is empty, trigger immediate repair
+                    val now = System.currentTimeMillis()
+                    if (!isLoading && mainLoadJob?.isActive != true && repairGapsJob?.isActive != true && (now - lastPanicRepairTime > 2000)) {
+                        lastPanicRepairTime = now
+                        Log.w("MW_DEBUG", "[$prefsName] Panic Repair: Visible page $idx is empty! (isLoading=$isLoading). Triggering repair.")
+                        engineScope.launch { repairGaps(idx, checkOnlyNeighbors = true) }
+                    }
                 }
                 
                 if (isLoading) {
