@@ -396,16 +396,27 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var hasMoreHistory = true
     private var historyLoadJob: Job? = null
+    private val savedHistoryScroll = mutableMapOf<SettingTarget, Pair<Int, Int>>()
 
-    fun resetAndLoadHistory() {
+    fun saveHistoryScrollPosition(target: SettingTarget, index: Int, offset: Int) {
+        if (index >= 0) {
+            savedHistoryScroll[target] = index to offset.coerceAtLeast(0)
+        }
+    }
+
+    fun getSavedHistoryScrollPosition(target: SettingTarget): Pair<Int, Int> {
+        return savedHistoryScroll[target] ?: (0 to 0)
+    }
+
+    fun resetAndLoadHistory(initialLimit: Int = 100) {
         historyLoadJob?.cancel()
         _isLoadingHistory.value = false
         _historyList.value = emptyList()
         hasMoreHistory = true
-        loadMoreHistory()
+        loadMoreHistory(pageSize = initialLimit.coerceIn(100, 5000))
     }
 
-    fun loadMoreHistory() {
+    fun loadMoreHistory(pageSize: Int = 100) {
         if (_isLoadingHistory.value || !hasMoreHistory) return
         _isLoadingHistory.value = true
         
@@ -414,7 +425,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val targetName = _settingsTarget.value.name
                 val currentSize = _historyList.value.size
-                val more = historyDao.getHistoryPaged(targetName, 100, currentSize)
+                val limit = pageSize.coerceIn(100, 5000)
+                val more = historyDao.getHistoryPaged(targetName, limit, currentSize)
                 
                 if (more.isNotEmpty()) {
                     val currentList = _historyList.value
@@ -425,7 +437,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         more.filter { !existing.contains(it) }
                     }
                     _historyList.value = currentList + newUnique
-                    hasMoreHistory = more.size == 100
+                    hasMoreHistory = more.size == limit
                 } else {
                     hasMoreHistory = false
                 }

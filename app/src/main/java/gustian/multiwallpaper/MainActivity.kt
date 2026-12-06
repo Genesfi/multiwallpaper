@@ -3760,21 +3760,49 @@ fun RotationHistoryDialog(
     val historyList by viewModel.historyList.collectAsState()
     val isLoadingHistory by viewModel.isLoadingHistory.collectAsState()
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
+    val favorites by viewModel.favorites.collectAsState(initial = emptyList())
+    val scannedImages by viewModel.scannedImages.collectAsState()
+    val focalPointsMap by viewModel.focalPointsMap.collectAsState()
     val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val historyScope = rememberCoroutineScope()
+    var restoredForTarget by remember { mutableStateOf<gustian.multiwallpaper.ui.SettingTarget?>(null) }
 
     LaunchedEffect(settingsTarget) {
-        viewModel.resetAndLoadHistory()
-        if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
-            gridState.scrollToItem(0)
+        restoredForTarget = null
+        val (savedIndex, _) = viewModel.getSavedHistoryScrollPosition(settingsTarget)
+        val initialLimit = if (savedIndex > 0) ((savedIndex + 40 + 99) / 100) * 100 else 100
+        viewModel.resetAndLoadHistory(initialLimit = initialLimit)
+    }
+
+    LaunchedEffect(settingsTarget, historyList.size, isLoadingHistory) {
+        if (restoredForTarget != settingsTarget && !isLoadingHistory) {
+            if (historyList.isNotEmpty()) {
+                val (savedIndex, savedOffset) = viewModel.getSavedHistoryScrollPosition(settingsTarget)
+                if (savedIndex > 0 || savedOffset > 0) {
+                    gridState.scrollToItem(savedIndex.coerceIn(0, historyList.lastIndex), savedOffset)
+                } else if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
+                    gridState.scrollToItem(0)
+                }
+                restoredForTarget = settingsTarget
+            } else if (historyCount == 0) {
+                restoredForTarget = settingsTarget
+            }
         }
     }
 
-    LaunchedEffect(gridState, historyList.size, isLoadingHistory) {
+    LaunchedEffect(gridState, settingsTarget, historyList.size, isLoadingHistory, restoredForTarget) {
         snapshotFlow {
             val layoutInfo = gridState.layoutInfo
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            lastVisible to layoutInfo.totalItemsCount
-        }.collect { (lastVisible, total) ->
+            Triple(
+                gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset,
+                lastVisible,
+                layoutInfo.totalItemsCount
+            )
+        }.collect { (scrollPos, lastVisible, total) ->
+            if (restoredForTarget == settingsTarget && historyList.isNotEmpty()) {
+                viewModel.saveHistoryScrollPosition(settingsTarget, scrollPos.first, scrollPos.second)
+            }
             if (total > 0 && lastVisible >= total - 12 && !isLoadingHistory && viewModel.hasMoreHistory()) {
                 viewModel.loadMoreHistory()
             }
@@ -3783,6 +3811,7 @@ fun RotationHistoryDialog(
 
     val selectedUris = remember { mutableStateListOf<String>() }
     var previewIndex by remember { mutableStateOf<Int?>(null) }
+    var lastPreviewPageIndex by remember { mutableStateOf<Int?>(null) }
 
     AlertDialog(
         onDismissRequest = {
@@ -3966,14 +3995,12 @@ fun RotationHistoryDialog(
     )
 
     if (previewIndex != null) {
-        val favorites by viewModel.favorites.collectAsState(initial = emptyList())
-        val scannedImages by viewModel.scannedImages.collectAsState()
-        val focalPointsMap by viewModel.focalPointsMap.collectAsState()
         val manualFocalUris = remember(focalPointsMap) { focalPointsMap.filterValues { it.isManual }.keys }
         val scannedMap = remember(scannedImages) { scannedImages.associateBy { it.uriString } }
         val favMap = remember(favorites) { favorites.associateBy { it.uriString } }
-        val historyImgs = remember(historyList, scannedMap, favMap) {
+        val historyImgs = remember(historyList, scannedMap, favMap, focalPointsMap) {
             historyList.map { uri ->
+                val fp = focalPointsMap[uri]
                 val scanned = scannedMap[uri]
                 val fav = favMap[uri]
                 val rawName = uri.substringAfterLast("/")
@@ -3984,8 +4011,8 @@ fun RotationHistoryDialog(
                     displayName = scanned?.displayName ?: fav?.displayName ?: cleanName,
                     isFavorite = fav != null,
                     date = scanned?.date ?: 0L,
-                    focalX = scanned?.focalX ?: fav?.focalX,
-                    focalY = scanned?.focalY ?: fav?.focalY,
+                    focalX = fp?.focalX ?: scanned?.focalX ?: fav?.focalX,
+                    focalY = fp?.focalY ?: scanned?.focalY ?: fav?.focalY,
                     isVideo = scanned?.isVideo ?: fav?.isVideo ?: isVideoUri(uri)
                 )
             }
@@ -3995,7 +4022,21 @@ fun RotationHistoryDialog(
             ImageDetailDialog(
                 images = historyImgs,
                 initialIndex = previewIndex!!.coerceIn(0, historyImgs.size - 1),
-                onDismiss = { previewIndex = null },
+                onDismiss = {
+                    val lastViewed = lastPreviewPageIndex
+                    previewIndex = null
+                    lastPreviewPageIndex = null
+                    if (lastViewed != null && lastViewed in historyList.indices) {
+                        val isAlreadyVisible = gridState.layoutInfo.visibleItemsInfo.any { it.index == lastViewed }
+                        if (!isAlreadyVisible) {
+                            historyScope.launch {
+                                gridState.scrollToItem(lastViewed)
+                                viewModel.saveHistoryScrollPosition(settingsTarget, lastViewed, 0)
+                            }
+                        }
+                    }
+                },
+                onPageChanged = { lastPreviewPageIndex = it },
                 onToggleFavorite = { viewModel.toggleFavorite(it) },
                 onBlacklist = { img ->
                     viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
@@ -4211,6 +4252,7 @@ fun ImageDetailDialog(
     onRelease: ((WallpaperImg) -> Unit)? = null,
     onLoadMore: (() -> Unit)? = null,
     onOpenInGallery: ((WallpaperImg) -> Unit)? = null,
+    onPageChanged: ((Int) -> Unit)? = null,
     manualFocalUris: Set<String> = emptySet(),
     isLockTarget: Boolean = false
 ) {
@@ -4242,6 +4284,10 @@ fun ImageDetailDialog(
     }
 
     val currentIndex = if (isWebtoonMode) webtoonCurrentIndex else pagerState.currentPage
+
+    LaunchedEffect(currentIndex) {
+        onPageChanged?.invoke(currentIndex)
+    }
 
     fun animateAndRemove(targetImg: WallpaperImg, action: (WallpaperImg) -> Unit) {
         if (fadingOutUri != null) return
@@ -4332,17 +4378,33 @@ fun ImageDetailDialog(
     val detectedFocalCache = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
     val manualPinOverrides = remember { mutableStateMapOf<String, Boolean>() }
 
-    // Auto-detect Smart Crop Face AI coordinates on-demand when opening an image that lacks them
+    // Auto-detect Smart Crop Face AI coordinates on-demand for current slide + immediate neighbors
+    // so swiping next-next renders directly at the resolved crop without a pre-crop -> crop jump.
     val activeImgForAi = visibleImages.getOrNull(currentIndex)
     LaunchedEffect(activeImgForAi?.uriString) {
         isEditingFocus = false
-        if (activeImgForAi != null && !activeImgForAi.isVideo) {
-            val hasCoords = (activeImgForAi.focalX != null && activeImgForAi.focalY != null) ||
-                detectedFocalCache.containsKey(activeImgForAi.uriString)
-            if (!hasCoords) {
-                val detected = onDetectSmartCrop?.invoke(activeImgForAi, false)
+    }
+    LaunchedEffect(currentIndex, visibleImages.size, activeImgForAi?.focalX, activeImgForAi?.focalY) {
+        val candidateIndices = listOf(
+            currentIndex,
+            currentIndex + 1,
+            currentIndex + 2,
+            currentIndex - 1
+        ).distinct().filter { it in visibleImages.indices }
+
+        for (idx in candidateIndices) {
+            val targetImg = visibleImages.getOrNull(idx) ?: continue
+            if (targetImg.isVideo) continue
+            val fx = targetImg.focalX
+            val fy = targetImg.focalY
+            if (fx != null && fy != null) {
+                if (!detectedFocalCache.containsKey(targetImg.uriString)) {
+                    detectedFocalCache[targetImg.uriString] = fx to fy
+                }
+            } else if (!detectedFocalCache.containsKey(targetImg.uriString)) {
+                val detected = onDetectSmartCrop?.invoke(targetImg, false)
                 if (detected != null) {
-                    detectedFocalCache[activeImgForAi.uriString] = detected
+                    detectedFocalCache[targetImg.uriString] = detected
                 }
             }
         }
@@ -4659,11 +4721,10 @@ fun ImageDetailDialog(
                                     Alignment.Center
                                 }
                             }
-                            val smartScale = remember(isSmartPreview, isActivelyEditingThisPage, resolvedFocal, previewZoomScale) {
+                            val smartScale = remember(isSmartPreview, isActivelyEditingThisPage, previewZoomScale) {
                                 when {
                                     isActivelyEditingThisPage -> ContentScale.Fit
-                                    isSmartPreview && resolvedFocal != null -> previewZoomScale
-                                    isSmartPreview -> ContentScale.Crop
+                                    isSmartPreview -> previewZoomScale
                                     else -> ContentScale.Fit
                                 }
                             }
