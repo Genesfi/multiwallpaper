@@ -239,7 +239,16 @@ fun MainLayout() {
     var settingsSearchQuery by remember { mutableStateOf("") }
     var gallerySearchActive by remember { mutableStateOf(false) }
     var showRotationHistoryDialog by remember { mutableStateOf(false) }
+    val pendingGalleryJump by viewModel.pendingGalleryJump.collectAsState()
     val context = LocalContext.current
+
+    LaunchedEffect(pendingGalleryJump) {
+        if (pendingGalleryJump != null) {
+            showRotationHistoryDialog = false
+            gallerySearchActive = false
+            currentTab = NavigationTab.GALLERY
+        }
+    }
 
     BackHandler(enabled = currentTab == NavigationTab.SETTINGS && (settingsSearchActive || selectedSettingsCategory != null)) {
         if (settingsSearchActive) {
@@ -451,6 +460,14 @@ fun MainLayout() {
                             viewModel.scanFolders()
                             viewModel.triggerReload()
                         }) { Icon(Icons.Default.Refresh, null, tint = MaterialTheme.colorScheme.primary) }
+                    } else if (currentTab == NavigationTab.FOLDERS) {
+                        IconButton(onClick = { showRotationHistoryDialog = true }) {
+                            Icon(Icons.Default.History, contentDescription = "Rotation History", tint = MaterialTheme.colorScheme.onSurface)
+                        }
+                        IconButton(onClick = {
+                            viewModel.scanFolders()
+                            viewModel.triggerReload()
+                        }) { Icon(Icons.Default.Refresh, null, tint = MaterialTheme.colorScheme.primary) }
                     } else {
                         IconButton(onClick = { 
                             viewModel.scanFolders()
@@ -502,12 +519,17 @@ fun MainLayout() {
                         selectedCategory = selectedSettingsCategory,
                         onSelectCategory = { selectedSettingsCategory = it },
                         searchQuery = settingsSearchQuery,
-                        showCooldownDialog = showRotationHistoryDialog,
-                        onShowCooldownDialogChange = { showRotationHistoryDialog = it }
+                        onOpenRotationHistory = { showRotationHistoryDialog = true }
                     )
                 }
             }
             if (showMultiSelectDialog) MultiFolderSelectDialog(viewModel, { showMultiSelectDialog = false })
+            if (showRotationHistoryDialog) {
+                RotationHistoryDialog(
+                    viewModel = viewModel,
+                    onDismiss = { showRotationHistoryDialog = false }
+                )
+            }
 
             if (isLoadingPreset) {
                 Box(
@@ -1303,8 +1325,12 @@ fun GalleryScreen(viewModel: HomeViewModel) {
     val selectedFolderUris by viewModel.selectedGalleryFolderUris.collectAsState()
     val searchQuery by viewModel.gallerySearchQuery.collectAsState()
     val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
+    val pendingGalleryJump by viewModel.pendingGalleryJump.collectAsState()
+    val context = LocalContext.current
 
     var viewerOpenIndex by remember { mutableStateOf<Int?>(null) }
+    var highlightedUri by remember { mutableStateOf<String?>(null) }
+    var pendingScrollTarget by remember { mutableStateOf<Triple<Int, String, String>?>(null) }
     
     var currentPage by remember { mutableIntStateOf(1) }
     val itemsPerPage = 20
@@ -1335,6 +1361,38 @@ fun GalleryScreen(viewModel: HomeViewModel) {
 
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     val expandedCount = expanded.values.count { it }
+
+    LaunchedEffect(pendingGalleryJump, allGrouped, isGalleryLoading, isScanning) {
+        val targetImg = pendingGalleryJump ?: return@LaunchedEffect
+        val groupIndex = allGrouped.indexOfFirst { (folderUri, imgs) ->
+            imgs.any { it.uriString == targetImg.uriString } || folderUri == targetImg.folderUriString
+        }
+        if (groupIndex != -1) {
+            val targetPage = groupIndex / itemsPerPage
+            val matchedFolderUri = allGrouped[groupIndex].first
+            expanded[matchedFolderUri] = true
+            highlightedUri = targetImg.uriString
+            pendingScrollTarget = Triple(targetPage, matchedFolderUri, targetImg.uriString)
+            currentPage = targetPage + 1
+            if (pagerState.currentPage != targetPage) {
+                pagerState.scrollToPage(targetPage)
+            }
+            viewModel.clearPendingGalleryJump()
+        } else if (!isGalleryLoading && !isScanning) {
+            kotlinx.coroutines.delay(350)
+            if (pendingGalleryJump == targetImg) {
+                viewModel.clearPendingGalleryJump()
+                Toast.makeText(context, "Folder not found in current Gallery target", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    LaunchedEffect(highlightedUri) {
+        if (highlightedUri != null) {
+            kotlinx.coroutines.delay(2800)
+            highlightedUri = null
+        }
+    }
     
     Column(modifier = Modifier.fillMaxSize()) {
         TargetSwitcher(
@@ -1392,8 +1450,33 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                         .drop((pageIndex - 1) * itemsPerPage)
                         .take(itemsPerPage)
                 }
+                val listState = rememberLazyListState()
+
+                LaunchedEffect(pendingScrollTarget, pagedGroups, expanded[pendingScrollTarget?.second]) {
+                    val scrollTarget = pendingScrollTarget
+                    if (scrollTarget != null && scrollTarget.first == page) {
+                        val (_, matchedFolderUri, targetUri) = scrollTarget
+                        if (expanded[matchedFolderUri] == true) {
+                            var itemIdx = 0
+                            var foundItemIdx = -1
+                            for ((fUri, fImgs) in pagedGroups) {
+                                if (fUri == matchedFolderUri) {
+                                    val imgPos = fImgs.indexOfFirst { it.uriString == targetUri }
+                                    foundItemIdx = if (imgPos != -1) itemIdx + 1 + (imgPos / 3) else itemIdx
+                                    break
+                                }
+                                itemIdx += if (expanded[fUri] == true) 1 + ((fImgs.size + 2) / 3) else 1
+                            }
+                            if (foundItemIdx != -1) {
+                                listState.animateScrollToItem(foundItemIdx)
+                                pendingScrollTarget = null
+                            }
+                        }
+                    }
+                }
 
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = 16.dp,
@@ -1487,7 +1570,11 @@ fun GalleryScreen(viewModel: HomeViewModel) {
                             Row(modifier = Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 chunks[i].forEach { img ->
                                     val sel = selectedUris.contains(img.uriString)
-                                    Box(modifier = Modifier.weight(1f).aspectRatio(0.85f).clip(RoundedCornerShape(12.dp)).background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant).combinedClickable(
+                                    val isHighlighted = highlightedUri == img.uriString
+                                    Box(modifier = Modifier.weight(1f).aspectRatio(0.85f).clip(RoundedCornerShape(12.dp)).then(
+                                        if (isHighlighted) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+                                        else Modifier
+                                    ).background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant).combinedClickable(
                                         onClick = { 
                                             if (selectedUris.isNotEmpty()) viewModel.toggleGalleryUriSelection(img.uriString) 
                                             else {
@@ -1859,6 +1946,7 @@ fun FavoritesScreen(viewModel: HomeViewModel) {
             onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
             onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
             onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+            onOpenInGallery = { viewModel.requestOpenInGallery(it) },
             isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK
         )
     }
@@ -1929,8 +2017,7 @@ private fun SettingsScreen(
     selectedCategory: SettingsCategory?,
     onSelectCategory: (SettingsCategory?) -> Unit,
     searchQuery: String,
-    showCooldownDialog: Boolean,
-    onShowCooldownDialogChange: (Boolean) -> Unit
+    onOpenRotationHistory: () -> Unit
 ) {
     val settingsTarget by viewModel.settingsTarget.collectAsState()
     val totalSeconds by viewModel.intervalSeconds.collectAsState()
@@ -2161,7 +2248,7 @@ private fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onShowCooldownDialogChange(true) }
+                            .clickable { onOpenRotationHistory() }
                             .padding(horizontal = 20.dp, vertical = 16.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2545,7 +2632,7 @@ private fun SettingsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Rotation History Limit", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                                TextButton(onClick = { onShowCooldownDialogChange(true) }, contentPadding = PaddingValues(0.dp)) {
+                                TextButton(onClick = { onOpenRotationHistory() }, contentPadding = PaddingValues(0.dp)) {
                                     Text("View History ($historyCount)", fontSize = 12.sp)
                                 }
                             }
@@ -3386,198 +3473,6 @@ private fun SettingsScreen(
             }
         }
 
-        // --- ROTATION HISTORY DIALOG (Accessible from Hub, TopBar, or Media & Rotation) ---
-        if (showCooldownDialog) {
-            val historyList by viewModel.historyList.collectAsState()
-            val isLoadingHistory by viewModel.isLoadingHistory.collectAsState()
-
-            LaunchedEffect(settingsTarget) {
-                viewModel.resetAndLoadHistory()
-            }
-
-            val selectedUris = remember { mutableStateListOf<String>() }
-            var previewIndex by remember { mutableStateOf<Int?>(null) }
-
-            AlertDialog(
-                onDismissRequest = {
-                    if (selectedUris.isNotEmpty()) selectedUris.clear()
-                    else onShowCooldownDialogChange(false)
-                },
-                title = {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("History ($historyCount)")
-                            Text(
-                                if (selectedUris.isEmpty()) "Click to preview • Long press to mark"
-                                else "${selectedUris.size} selected",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (selectedUris.isNotEmpty()) {
-                            IconButton(onClick = {
-                                viewModel.removeMultipleFromHistory(selectedUris.toList())
-                                selectedUris.clear()
-                                viewModel.resetAndLoadHistory()
-                            }) {
-                                Icon(Icons.Default.Delete, "Release Selected", tint = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                    }
-                },
-                text = {
-                    if (historyList.isEmpty() && !isLoadingHistory) {
-                        Text("No images in history yet.")
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(3),
-                            modifier = Modifier.heightIn(max = 450.dp),
-                            contentPadding = PaddingValues(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            itemsIndexed(historyList) { index, uri ->
-                                if (index >= historyList.size - 10) {
-                                    SideEffect {
-                                        viewModel.loadMoreHistory()
-                                    }
-                                }
-
-                                val isSelected = selectedUris.contains(uri)
-                                Box(
-                                    modifier = Modifier
-                                        .aspectRatio(0.7f)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                        .combinedClickable(
-                                            onClick = {
-                                                if (selectedUris.isNotEmpty()) {
-                                                    if (isSelected) selectedUris.remove(uri) else selectedUris.add(uri)
-                                                } else {
-                                                    previewIndex = index
-                                                }
-                                            },
-                                            onLongClick = {
-                                                if (!isSelected) selectedUris.add(uri)
-                                            }
-                                        )
-                                ) {
-                                    AsyncImage(
-                                        model = Uri.parse(uri),
-                                        contentDescription = null,
-                                        modifier = Modifier.fillMaxSize().alpha(if (isSelected) 0.6f else 1f),
-                                        contentScale = ContentScale.Crop
-                                    )
-                                    if (isVideoUri(uri)) {
-                                        Surface(
-                                            color = Color.Black.copy(alpha = 0.65f),
-                                            shape = RoundedCornerShape(4.dp),
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(6.dp)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.PlayArrow,
-                                                    contentDescription = null,
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(10.dp)
-                                                )
-                                                Spacer(Modifier.width(2.dp))
-                                                Text(
-                                                    "VIDEO",
-                                                    color = Color.White,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (isSelected) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (isLoadingHistory) {
-                                item(span = { GridItemSpan(3) }) {
-                                    Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator(Modifier.size(24.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        if (selectedUris.isNotEmpty()) selectedUris.clear()
-                        else onShowCooldownDialogChange(false)
-                    }) {
-                        Text(if (selectedUris.isNotEmpty()) "Cancel" else "Close")
-                    }
-                }
-            )
-
-            if (previewIndex != null) {
-                val scannedMap = remember(scannedImages) { scannedImages.associateBy { it.uriString } }
-                val favMap = remember(favorites) { favorites.associateBy { it.uriString } }
-                val historyImgs = remember(historyList, scannedMap, favMap) {
-                    historyList.map { uri ->
-                        val scanned = scannedMap[uri]
-                        val fav = favMap[uri]
-                        val rawName = uri.substringAfterLast("/")
-                        val cleanName = try { Uri.decode(rawName) } catch (_: Exception) { rawName }
-                        WallpaperImg(
-                            uriString = uri,
-                            folderUriString = scanned?.folderUriString ?: fav?.folderUriString ?: uri.substringBeforeLast("/"),
-                            displayName = scanned?.displayName ?: fav?.displayName ?: cleanName,
-                            isFavorite = fav != null,
-                            date = scanned?.date ?: 0L,
-                            focalX = scanned?.focalX ?: fav?.focalX,
-                            focalY = scanned?.focalY ?: fav?.focalY,
-                            isVideo = scanned?.isVideo ?: fav?.isVideo ?: isVideoUri(uri)
-                        )
-                    }
-                }
-
-                if (historyImgs.isNotEmpty()) {
-                    ImageDetailDialog(
-                        images = historyImgs,
-                        initialIndex = previewIndex!!.coerceIn(0, historyImgs.size - 1),
-                        onDismiss = { previewIndex = null },
-                        onToggleFavorite = { viewModel.toggleFavorite(it) },
-                        onBlacklist = { img ->
-                            viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
-                        },
-                        isWebtoonMode = webtoonViewMode,
-                        onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
-                        onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
-                        onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
-                        isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK,
-                        onRelease = { img ->
-                            viewModel.removeFromHistory(img.uriString)
-                        },
-                        onLoadMore = {
-                            if (viewModel.hasMoreHistory()) {
-                                viewModel.loadMoreHistory()
-                            }
-                        }
-                    )
-                }
-            }
-        }
-
         // --- FULL SCREEN PREVIEW OVERLAY ---
         if (isPreviewActive) {
             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -3741,6 +3636,208 @@ private fun SettingsScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun RotationHistoryDialog(
+    viewModel: HomeViewModel,
+    onDismiss: () -> Unit
+) {
+    val settingsTarget by viewModel.settingsTarget.collectAsState()
+    val historyCount by viewModel.historyCount.collectAsState()
+    val historyList by viewModel.historyList.collectAsState()
+    val isLoadingHistory by viewModel.isLoadingHistory.collectAsState()
+    val webtoonViewMode by viewModel.webtoonViewMode.collectAsState()
+    val favorites by viewModel.favorites.collectAsState(initial = emptyList())
+    val scannedImages by viewModel.scannedImages.collectAsState()
+
+    LaunchedEffect(settingsTarget) {
+        viewModel.resetAndLoadHistory()
+    }
+
+    val selectedUris = remember { mutableStateListOf<String>() }
+    var previewIndex by remember { mutableStateOf<Int?>(null) }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (selectedUris.isNotEmpty()) selectedUris.clear()
+            else onDismiss()
+        },
+        title = {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("History ($historyCount)")
+                    Text(
+                        if (selectedUris.isEmpty()) "Click to preview • Long press to mark"
+                        else "${selectedUris.size} selected",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (selectedUris.isNotEmpty()) {
+                    IconButton(onClick = {
+                        viewModel.removeMultipleFromHistory(selectedUris.toList())
+                        selectedUris.clear()
+                        viewModel.resetAndLoadHistory()
+                    }) {
+                        Icon(Icons.Default.Delete, "Release Selected", tint = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        },
+        text = {
+            if (historyList.isEmpty() && !isLoadingHistory) {
+                Text("No images in history yet.")
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.heightIn(max = 450.dp),
+                    contentPadding = PaddingValues(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(historyList) { index, uri ->
+                        if (index >= historyList.size - 10) {
+                            SideEffect {
+                                viewModel.loadMoreHistory()
+                            }
+                        }
+
+                        val isSelected = selectedUris.contains(uri)
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(0.7f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .combinedClickable(
+                                    onClick = {
+                                        if (selectedUris.isNotEmpty()) {
+                                            if (isSelected) selectedUris.remove(uri) else selectedUris.add(uri)
+                                        } else {
+                                            previewIndex = index
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (!isSelected) selectedUris.add(uri)
+                                    }
+                                )
+                        ) {
+                            AsyncImage(
+                                model = Uri.parse(uri),
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize().alpha(if (isSelected) 0.6f else 1f),
+                                contentScale = ContentScale.Crop
+                            )
+                            if (isVideoUri(uri)) {
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(4.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(Modifier.width(2.dp))
+                                        Text(
+                                            "VIDEO",
+                                            color = Color.White,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                            if (isSelected) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+
+                    if (isLoadingHistory) {
+                        item(span = { GridItemSpan(3) }) {
+                            Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(24.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (selectedUris.isNotEmpty()) selectedUris.clear()
+                else onDismiss()
+            }) {
+                Text(if (selectedUris.isNotEmpty()) "Cancel" else "Close")
+            }
+        }
+    )
+
+    if (previewIndex != null) {
+        val scannedMap = remember(scannedImages) { scannedImages.associateBy { it.uriString } }
+        val favMap = remember(favorites) { favorites.associateBy { it.uriString } }
+        val historyImgs = remember(historyList, scannedMap, favMap) {
+            historyList.map { uri ->
+                val scanned = scannedMap[uri]
+                val fav = favMap[uri]
+                val rawName = uri.substringAfterLast("/")
+                val cleanName = try { Uri.decode(rawName) } catch (_: Exception) { rawName }
+                WallpaperImg(
+                    uriString = uri,
+                    folderUriString = scanned?.folderUriString ?: fav?.folderUriString ?: uri.substringBeforeLast("/"),
+                    displayName = scanned?.displayName ?: fav?.displayName ?: cleanName,
+                    isFavorite = fav != null,
+                    date = scanned?.date ?: 0L,
+                    focalX = scanned?.focalX ?: fav?.focalX,
+                    focalY = scanned?.focalY ?: fav?.focalY,
+                    isVideo = scanned?.isVideo ?: fav?.isVideo ?: isVideoUri(uri)
+                )
+            }
+        }
+
+        if (historyImgs.isNotEmpty()) {
+            ImageDetailDialog(
+                images = historyImgs,
+                initialIndex = previewIndex!!.coerceIn(0, historyImgs.size - 1),
+                onDismiss = { previewIndex = null },
+                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                onBlacklist = { img ->
+                    viewModel.blacklistCurrentUri(img.uriString, img.folderUriString, img.displayName)
+                },
+                isWebtoonMode = webtoonViewMode,
+                onToggleWebtoonMode = { viewModel.setWebtoonViewMode(!webtoonViewMode) },
+                onDetectSmartCrop = { targetImg, force -> viewModel.detectSmartCropForImage(targetImg.uriString, force) },
+                onUpdateManualFocal = { targetImg, x, y -> viewModel.updateManualFocalPoint(targetImg.uriString, x, y) },
+                onOpenInGallery = { viewModel.requestOpenInGallery(it) },
+                isLockTarget = settingsTarget == gustian.multiwallpaper.ui.SettingTarget.LOCK,
+                onRelease = { img ->
+                    viewModel.removeFromHistory(img.uriString)
+                },
+                onLoadMore = {
+                    if (viewModel.hasMoreHistory()) {
+                        viewModel.loadMoreHistory()
+                    }
+                }
+            )
         }
     }
 }
@@ -3935,6 +4032,7 @@ fun ImageDetailDialog(
     onUpdateManualFocal: ((WallpaperImg, Float, Float) -> Unit)? = null,
     onRelease: ((WallpaperImg) -> Unit)? = null,
     onLoadMore: (() -> Unit)? = null,
+    onOpenInGallery: ((WallpaperImg) -> Unit)? = null,
     isLockTarget: Boolean = false
 ) {
     val context = LocalContext.current
@@ -5269,6 +5367,23 @@ fun ImageDetailDialog(
                                         Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text("Open File in System Viewer", fontSize = 12.sp)
+                                    }
+
+                                    if (onOpenInGallery != null) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                showLocationDialog = false
+                                                onDismiss()
+                                                onOpenInGallery(currentImg)
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                        ) {
+                                            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Open Folder in App Gallery", fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }

@@ -233,6 +233,24 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isLoadingPreset = MutableStateFlow(false)
     val isLoadingPreset = _isLoadingPreset.asStateFlow()
 
+    private val _pendingGalleryJump = MutableStateFlow<WallpaperImg?>(null)
+    val pendingGalleryJump = _pendingGalleryJump.asStateFlow()
+
+    fun requestOpenInGallery(img: WallpaperImg) {
+        if (_gallerySearchQuery.value.isNotEmpty()) {
+            _gallerySearchQuery.value = ""
+        }
+        val currentMediaFilter = _galleryMediaFilter.value
+        if ((currentMediaFilter == "PHOTO" && img.isVideo) || (currentMediaFilter == "VIDEO" && !img.isVideo)) {
+            setGalleryMediaFilter("ALL")
+        }
+        _pendingGalleryJump.value = img
+    }
+
+    fun clearPendingGalleryJump() {
+        _pendingGalleryJump.value = null
+    }
+
     private val _blurRadius = MutableStateFlow(0f)
     val blurRadius = _blurRadius.asStateFlow()
 
